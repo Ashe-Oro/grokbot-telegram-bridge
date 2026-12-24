@@ -2,7 +2,27 @@
 
 ## Unreleased
 
-Security changes for [existing installations](README.md#upgrading)
+## 2026-12-24
+
+Outgoing media, incoming video saving, and security hardening for existing
+installations. See [Upgrading](README.md#upgrading).
+
+### Outgoing media and incoming videos
+
+- Outbox replies can attach one local photo, video, document, or audio file with
+  `media_path` and optional `media_type`. The relay uploads it with Telegram
+  `sendPhoto`, `sendVideo`, `sendDocument`, or `sendAudio`. Text-only replies
+  still use `sendMessage`.
+- `text` is optional when a file is attached and is otherwise used as the caption.
+  Captions over 1024 characters send the file without a caption, then the full
+  text as a separate message.
+- Incoming regular Telegram videos (`message.video`) from admins are saved
+  and described in webhook events with `kind: "document"`. Members are asked to
+  describe the video or contact an admin.
+- Uploads are capped at 50 MiB. Photos over 10 MiB are sent as documents.
+  Telegram downloads remain capped at 20 MiB.
+
+### Security hardening
 
 - Stage media in `uploads/` or a dedicated `GROKBOT_UPLOAD_DIR`. Both text and
   media require approved users, groups addressed by current admins, or explicit
@@ -32,21 +52,3 @@ Security changes for [existing installations](README.md#upgrading)
   0600 or 0400 before using them. Symlinks in credential paths can block
   startup. Symlinks in upload paths, including parents of the default
   `uploads/` directory, prevent attachments from being sent.
-
-## 2026-12-24
-
-Outgoing media and incoming video saving.
-
-- Outbox replies can attach one local photo, video, document, or audio file with
-  `media_path` and optional `media_type`. The relay uploads it with Telegram
-  `sendPhoto`, `sendVideo`, `sendDocument`, or `sendAudio`. Text-only replies are
-  unchanged.
-- `text` is optional when a file is attached and is otherwise used as the caption.
-  Captions over 1024 characters send the file without a caption, then the full
-  text as a separate message.
-- The initial version checked final-component symlinks and rejected missing,
-  empty, non-regular and oversized files (50 MiB). It used initial metadata to
-  send photos over 10 MiB as documents.
-- Incoming regular Telegram videos (`message.video`) from admins are saved
-  and described in webhook events with `kind: "document"`. Members are asked to describe the video or
-  contact an admin.
