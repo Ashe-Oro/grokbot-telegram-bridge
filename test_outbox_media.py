@@ -13,6 +13,7 @@ class TestOutboxMedia(Base):
         super().setUp()
         with relay.state() as s:
             s["admin_groups"][str(OWNER)] = [GROUP]
+        os.mkdir(relay.upload_dir())
         self.uploads, self.text_calls = [], []
         self.upload_error = None
         self.mid = 100
@@ -45,7 +46,7 @@ class TestOutboxMedia(Base):
         return p
 
     def media(self, name, data):
-        p = os.path.join(self.tmp, name)
+        p = os.path.join(relay.upload_dir(), name)
         with open(p, "wb") as f:
             f.write(data)
         return p
@@ -54,12 +55,13 @@ class TestOutboxMedia(Base):
         return sorted(os.listdir(relay.FAILED))
 
     def pending(self):
-        return sorted(n for n in os.listdir(relay.OUTBOX) if n.endswith((".json", ".work")))
+        return sorted(n for d in (relay.OUTBOX, relay.outbox_work_dir())
+                      for n in os.listdir(d) if n.endswith((".json", ".work")))
 
     def parts(self, req):
         ctype = req.get_header("Content-type")
         msg = email.parser.BytesParser(policy=email.policy.HTTP).parsebytes(
-            b"Content-Type: " + ctype.encode() + b"\r\n\r\n" + req.data)
+            b"Content-Type: " + ctype.encode() + b"\r\n\r\n" + b"".join(req.data))
         out = {}
         for part in msg.iter_parts():
             out[part.get_param("name", header="content-disposition")] = (
@@ -143,17 +145,139 @@ class TestOutboxMedia(Base):
         self.assertEqual(self.method(self.uploads[-1]), "sendAudio")
         self.assertIn("audio", self.parts(self.uploads[-1]))
 
+    def test_upload_root_traversal_and_links(self):
+        good = self.media("ok.txt", b"ok")
+        link = os.path.join(relay.upload_dir(), "parent")
+        os.symlink(self.tmp, link)
+        hard = os.path.join(relay.upload_dir(), "hard")
+        os.link(relay.STATE, hard)
+        for n, path in enumerate((relay.STATE, os.path.relpath(good), "uploads/ok.txt",
+                                  os.path.join(relay.upload_dir(), "..", "state.json"),
+                                  os.path.join(link, "state.json"), hard)):
+            self.write(f"{n}.json", {"chat_id": OWNER, "media_path": path})
+        relay.drain_outbox_once()
+        self.assertEqual(len(self.failed()), 6)
+        self.assertFalse(self.uploads)
+        self.assertNotIn(relay.STATE, self.out.getvalue())
+
+    def test_configured_upload_root_and_parent_swap(self):
+        root = os.path.join(self.tmp, "staging")
+        sub = os.path.join(root, "sub")
+        os.makedirs(sub)
+        path = os.path.join(sub, "state.json")
+        with open(path, "wb") as f:
+            f.write(b"example")
+        other = self.media("other.txt", b"example")
+        with patch.dict(os.environ, GROKBOT_UPLOAD_DIR=root):
+            media = relay.outbox_media({"media_path": path})
+            self.assertEqual(relay.read_media_bytes(media), b"example")
+            os.rename(sub, sub + ".old")
+            os.symlink(self.tmp, sub)
+            with self.assertRaises(relay.OutboxReject):
+                relay.send_media(OWNER, media, "")
+            with self.assertRaises(relay.OutboxReject):
+                relay.outbox_media({"media_path": other})
+        self.assertFalse(self.uploads)
+
+    def test_recheck_photo_size_on_read(self):
+        p = self.media("image.png", b"x")
+        with patch.object(relay, "MAX_PHOTO_UPLOAD", 2), patch.object(relay, "read_media_bytes", return_value=b"abc"):
+            relay.send_media(OWNER, relay.outbox_media({"media_path": p}), "")
+        self.assertEqual(self.method(self.uploads[0]), "sendDocument")
+        self.assertEqual(self.parts(self.uploads[0])["document"][0], b"abc")
+
+    def test_untrusted_progress_and_null_text(self):
+        p = self.media("clip.mp4", b"video")
+        for i, progress in enumerate(({"media_sent": True}, {"media_sent": False},
+                                      {"media_sent": "false"}, {"sent_chars": 1}, {"next_attempt": 0})):
+            self.write(f"{i}.json", {"chat_id": OWNER, "media_path": p, **progress})
+        self.write("5.json.work", {"chat_id": OWNER, "media_path": p, "media_sent": True})
+        self.write("6.json", {"chat_id": OWNER, "text": None})
+        relay.drain_outbox_once()
+        self.assertFalse(self.uploads or self.text_calls)
+        self.assertEqual(len(self.failed()), 7)
+        self.assertNotIn("sent reply", self.out.getvalue())
+
+    def test_recovery_requires_boolean_progress(self):
+        relay.drain_outbox_once()
+        for i, invalid in enumerate((1, 0, None, "false", {}, [])):
+            relay.atomic_json(os.path.join(relay.outbox_work_dir(), f"{i}.json"),
+                              {"chat_id": OWNER, "media_path": self.media("pic.jpg", b"x"),
+                               "media_sent": invalid, "text": "x"*1200})
+        relay.drain_outbox_once()
+        self.assertEqual(len(self.failed()), 6)
+        self.assertFalse(self.uploads or self.text_calls)
+
+    def test_surrogate_does_not_block_next_reply(self):
+        path = self.media("clip.mp4", b"x")
+        self.write("1.json", {"chat_id": OWNER, "media_path": path, "text": "\ud800"})
+        self.write("2.json", {"chat_id": OWNER, "media_path": path, "extra": "\udfff"})
+        self.write("3.json", {"chat_id": OWNER, "text": "ok"})
+        relay.drain_outbox_once()
+        self.assertEqual(self.failed(), ["1.json", "2.json"])
+        self.assertEqual([p["text"] for p in self.text_calls], ["ok"])
+        self.assertFalse(self.uploads)
+
+    def test_unicode_filename_and_multipart_buffer(self):
+        data = b"unique media bytes"
+        name = '東京_é"\r\n.mp4'
+        media = relay.outbox_media({"media_path": self.media(name, data)})
+        with patch.dict(os.environ, GROKBOT_UPLOAD_TIMEOUT="42"), \
+             patch.object(relay, "read_media_bytes", return_value=data), \
+             patch.object(urllib.request, "urlopen", wraps=urllib.request.urlopen) as post:
+            relay.send_media(OWNER, media, "")
+        req = self.uploads[0]
+        self.assertEqual(post.call_args.kwargs["timeout"], 42)
+        self.assertIs(req.data[-2], data)
+        self.assertEqual(int(req.get_header("Content-length")), len(b"".join(req.data)))
+        self.assertIn('filename="東京_é___.mp4"'.encode(), req.data[-3])
+
+    def test_lost_upload_ack_retries(self):
+        self.upload_error = TimeoutError()
+        self.write("ack.json", {"chat_id": OWNER, "media_path": self.media("clip.mp4", b"x")})
+        relay.drain_outbox_once()
+        self.upload_error = None
+        with patch.object(time, "time", return_value=time.time() + 10):
+            relay.drain_outbox_once()
+        self.assertEqual(len(self.uploads), 2)
+        self.assertFalse(self.pending())
+
+    def test_legacy_seen_chat_rejected_for_media(self):
+        with relay.state() as s:
+            s["seen_chats"] = [MEMBER]
+        self.write("seen.json", {"chat_id": MEMBER, "media_path": self.media("clip.mp4", b"x")})
+        relay.drain_outbox_once()
+        self.assertEqual(self.failed(), ["seen.json"])
+        self.assertFalse(self.uploads)
+
+    def test_progress_does_not_follow_tmp_or_lock_symlinks(self):
+        target = self.media("target", b"unchanged")
+        relay.drain_outbox_once()
+        for directory in (relay.OUTBOX, relay.outbox_work_dir()):
+            for suffix in (".tmp", ".work.tmp"):
+                os.symlink(target, os.path.join(directory, "entry.json" + suffix))
+        os.chmod(target, 0o400)
+        os.symlink(target, os.path.join(relay.OUTBOX, ".drain.lock"))
+        self.write("entry.json", {"chat_id": OWNER, "media_path": self.media("clip.mp4", b"video"),
+                                  "text": "x" * 1200})
+        relay.drain_outbox_once()
+        self.assertEqual(len(self.uploads), 1)
+        self.assertEqual(len(self.text_calls), 1)
+        with open(target, "rb") as f:
+            self.assertEqual(f.read(), b"unchanged")
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o400)
+
     def test_missing_media_goes_to_failed(self):
-        self.write("6.json", {"chat_id": GROUP, "text": "x", "media_path": os.path.join(self.tmp, "nope.mp4")})
+        self.write("6.json", {"chat_id": GROUP, "text": "x", "media_path": os.path.join(relay.upload_dir(), "nope.mp4")})
         relay.drain_outbox_once()
         self.assertEqual(self.uploads, [])
         self.assertEqual(self.failed(), ["6.json"])
         self.assertIn("media_path does not exist", self.out.getvalue())
 
     def test_directory_and_symlink_rejected(self):
-        d = os.path.join(self.tmp, "adir.mp4"); os.mkdir(d)
+        d = os.path.join(relay.upload_dir(), "adir.mp4"); os.mkdir(d)
         real = self.media("real.mp4", b"x")
-        link = os.path.join(self.tmp, "link.mp4"); os.symlink(real, link)
+        link = os.path.join(relay.upload_dir(), "link.mp4"); os.symlink(real, link)
         self.write("7.json", {"chat_id": GROUP, "media_path": d})
         self.write("8.json", {"chat_id": GROUP, "media_path": link})
         relay.drain_outbox_once()
@@ -221,10 +345,11 @@ class TestOutboxMedia(Base):
         relay.tg = tg
         relay.drain_outbox_once()
         self.assertEqual(len(self.uploads), 1)
-        work = os.path.join(relay.OUTBOX, "13.json.work")
+        work = os.path.join(relay.outbox_work_dir(), "13.json")
         with open(work) as f:
             rec = json.load(f)
         self.assertTrue(rec["media_sent"])
+        os.unlink(v)
         rec["next_attempt"] = 0
         with open(work, "w") as f:
             json.dump(rec, f)
@@ -239,7 +364,7 @@ class TestOutboxMedia(Base):
         self.write("14.json", {"chat_id": GROUP, "media_path": v})
         self.upload_error = urllib.error.URLError("down")
         relay.drain_outbox_once()
-        work = os.path.join(relay.OUTBOX, "14.json.work")
+        work = os.path.join(relay.outbox_work_dir(), "14.json")
         self.assertTrue(os.path.exists(work))
         self.assertIn("deferred", self.out.getvalue())
         self.assertNotIn(FAKE_TOKEN, self.out.getvalue())

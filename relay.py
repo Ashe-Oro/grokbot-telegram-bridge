@@ -8,9 +8,9 @@ Outbox replies may attach a local photo, video, document or audio file.
 Configuration comes from environment variables (see .env.example).
 Credential files are read as private data by bridge_config.
 """
-import base64, collections, fcntl, http.client, json, math, os, re, secrets, select, shutil, stat, subprocess, sys, threading, time, urllib.error, urllib.request
+import base64, collections, errno, fcntl, http.client, json, math, os, re, secrets, select, shutil, stat, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 from contextlib import contextmanager
-from bridge_config import load_dotenv, load_secrets
+from bridge_config import load_dotenv, load_secrets, open_nofollow
 
 os.umask(0o077)                    # also covers library use and approve.py
 
@@ -41,12 +41,16 @@ _BOT_URL_RE = re.compile(r"/bot[0-9]+:[A-Za-z0-9_-]+")
 
 def private_dir(path):
     os.makedirs(path, mode=0o700, exist_ok=True)
-    os.chmod(path, 0o700)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
 
 def private_open(path, mode):
     """Set permissions before writing, including when the file already exists."""
     flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if "a" in mode else os.O_TRUNC)
-    fd = os.open(path, flags, 0o600)
+    fd = os.open(path, flags | os.O_NOFOLLOW, 0o600)
     try:
         os.fchmod(fd, 0o600)
         return os.fdopen(fd, mode)
@@ -55,12 +59,16 @@ def private_open(path, mode):
         raise
 
 def atomic_json(path, value, indent=None):
-    tmp = path + ".tmp"
-    with private_open(tmp, "w") as f:
-        json.dump(value, f, ensure_ascii=False, indent=indent)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".bridge-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(value, f, ensure_ascii=False, indent=indent)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        _rm(tmp)
+        raise
     fd = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(fd)
@@ -72,6 +80,9 @@ def secure_runtime():
                  os.path.join(HOME, "incoming", "failed"), os.path.join(HOME, "jobs"),
                  os.path.join(HOME, "jobs", "failed")):
         private_dir(path)
+    private_dir(outbox_work_dir())
+    if not os.environ.get("GROKBOT_UPLOAD_DIR"):
+        private_dir(upload_dir())
     # Only media is traversed; do not chmod the code or a shared data tree recursively.
     for root, _, names in os.walk(MEDIA):
         private_dir(root)
@@ -298,59 +309,56 @@ MEDIA_EXT_TYPES = {".jpg": "photo", ".jpeg": "photo", ".png": "photo", ".webp": 
 class OutboxReject(Exception):
     """A bad outbox reply; the message is a short reason safe to log."""
 
-def outbox_media(r):
-    """Validate the optional media_path/media_type of an outbox reply.
-    Returns None for text-only replies, else dict(path, type, size, name)."""
-    if "media_path" not in r or r["media_path"] is None:
-        if r.get("media_type") is not None:
-            raise OutboxReject("media_type without media_path")
-        return None
-    path = r["media_path"]
-    if not isinstance(path, str) or not path.strip():
-        raise OutboxReject("invalid media_path")
+def upload_dir():
+    return os.environ.get("GROKBOT_UPLOAD_DIR") or os.path.join(HOME, "uploads")
+
+@contextmanager
+def open_attachment(path):
+    root = upload_dir().rstrip("/")
+    if (not isinstance(path, str) or not root or not os.path.isabs(root) or root.startswith("//")
+            or not path.startswith(root + "/") or ".." in path.split("/")
+            or any(os.path.commonpath((root, d)) == os.path.normpath(root) for d in (HOME, CODE_DIR))):
+        raise OutboxReject("media_path must be under the dedicated upload directory")
     try:
-        info = os.lstat(path)
+        path.encode("utf-8")
+        fd = open_nofollow(path)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise OutboxReject("media_path is not a regular file with a single link")
+            if info.st_size > MAX_UPLOAD:
+                raise OutboxReject(f"media file is {info.st_size} bytes, over Telegram's 50 MB upload limit")
+            if not info.st_size:
+                raise OutboxReject("media file is empty")
+            yield fd, info.st_size
+        finally:
+            os.close(fd)
     except FileNotFoundError:
         raise OutboxReject("media_path does not exist") from None
     except (OSError, ValueError) as e:
+        if getattr(e, "errno", None) == errno.ELOOP:
+            raise OutboxReject("media_path is a symlink") from None
         raise OutboxReject(f"media_path unreadable ({type(e).__name__})") from None
-    if stat.S_ISLNK(info.st_mode):
-        raise OutboxReject("media_path is a symlink")
-    if not stat.S_ISREG(info.st_mode):
-        raise OutboxReject("media_path is not a regular file")
-    mtype = r.get("media_type")
-    if mtype is None:
-        mtype = MEDIA_EXT_TYPES.get(os.path.splitext(path)[1].lower(), "document")
-    if mtype not in SEND_MEDIA:
-        raise OutboxReject("invalid media_type")
-    if mtype == "photo" and info.st_size > MAX_PHOTO_UPLOAD:
-        mtype = "document"          # Telegram rejects photos over 10 MB
-    if info.st_size > MAX_UPLOAD:
-        raise OutboxReject(f"media file is {info.st_size} bytes, over Telegram's 50 MB upload limit")
-    if info.st_size == 0:
-        raise OutboxReject("media file is empty")
-    return {"path": path, "type": mtype, "size": info.st_size, "name": os.path.basename(path)}
+
+def outbox_media(r):
+    path, mtype = r.get("media_path"), r.get("media_type")
+    if path is None:
+        if mtype is not None:
+            raise OutboxReject("media_type without media_path")
+        return None
+    with open_attachment(path) as (_, size):
+        if mtype is None:
+            mtype = MEDIA_EXT_TYPES.get(os.path.splitext(path)[1].lower(), "document")
+        if not isinstance(mtype, str) or mtype not in SEND_MEDIA:
+            raise OutboxReject("invalid media_type")
+        if mtype == "photo" and size > MAX_PHOTO_UPLOAD:
+            mtype = "document"
+        return {"path": path, "type": mtype, "size": size, "name": os.path.basename(path)}
 
 def read_media_bytes(media):
-    """Open without following symlinks and re-check type and size at send time."""
-    try:
-        fd = os.open(media["path"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError as e:
-        raise OutboxReject(f"media_path unreadable ({type(e).__name__})") from None
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise OutboxReject("media_path is not a regular file")
-        if info.st_size > MAX_UPLOAD:
-            raise OutboxReject(f"media file is {info.st_size} bytes, over Telegram's 50 MB upload limit")
-        if info.st_size == 0:
-            raise OutboxReject("media file is empty")
-        with os.fdopen(fd, "rb") as f:
-            fd = None
+    with open_attachment(media["path"]) as (fd, _):
+        with os.fdopen(fd, "rb", closefd=False) as f:
             data = f.read(MAX_UPLOAD + 1)
-    finally:
-        if fd is not None:
-            os.close(fd)
     if len(data) > MAX_UPLOAD:
         raise OutboxReject("media file over Telegram's 50 MB upload limit")
     if not data:
@@ -360,7 +368,7 @@ def read_media_bytes(media):
 def tg_upload(method, params, file_field, filename, data, timeout=300):
     token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
     boundary = "----grokbot" + secrets.token_hex(16)
-    safe_name = re.sub(r'[^A-Za-z0-9._-]', "_", filename) or "file"
+    safe_name = "".join(c if c.isalnum() or c in "._-" else "_" for c in filename) or "file"
     parts = []
     for k, v in params.items():
         if v is None:
@@ -368,15 +376,15 @@ def tg_upload(method, params, file_field, filename, data, timeout=300):
         parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n'.encode()
                      + str(v).encode("utf-8") + b"\r\n")
     parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{file_field}"; '
-                 f'filename="{safe_name}"\r\nContent-Type: application/octet-stream\r\n\r\n'.encode()
-                 + data + b"\r\n")
-    parts.append(f"--{boundary}--\r\n".encode())
-    body = b"".join(parts)
+                 f'filename="{safe_name}"\r\nContent-Type: application/octet-stream\r\n\r\n'.encode())
+    # urllib accepts an iterable with explicit Content-Length. Avoid copying the file
+    # into a second multipart buffer or relying on chunked transfer support.
+    parts.extend((data, f"\r\n--{boundary}--\r\n".encode()))
     try:
         req = urllib.request.Request(
-            f"https://api.telegram.org/bot{token}/{method}", data=body,
+            f"https://api.telegram.org/bot{token}/{method}", data=parts,
             headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
-                     "Content-Length": str(len(body))})
+                     "Content-Length": str(sum(map(len, parts)))})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
     except urllib.error.HTTPError as e:
@@ -399,15 +407,19 @@ def tg_upload(method, params, file_field, filename, data, timeout=300):
     return rbody["result"]
 
 def send_media(chat_id, media, caption, reply_to=None):
-    method, field = SEND_MEDIA[media["type"]]
     data = read_media_bytes(media)
+    media["size"] = len(data)
+    if media["type"] == "photo" and len(data) > MAX_PHOTO_UPLOAD:
+        media["type"] = "document"
+    method, field = SEND_MEDIA[media["type"]]
     p = {"chat_id": chat_id, "caption": caption or None}
     if reply_to:
         p["reply_to_message_id"] = reply_to
         p["allow_sending_without_reply"] = "true"
     if media["type"] == "video":
         p["supports_streaming"] = "true"
-    result = tg_upload(method, p, field, media["name"], data)
+    result = tg_upload(method, p, field, media["name"], data,
+                       timeout=env_limit("GROKBOT_UPLOAD_TIMEOUT", 300))
     return result.get("message_id") if isinstance(result, dict) else None
 
 def outbox_chat_allowed(chat_id):
@@ -1241,115 +1253,155 @@ def typing_loop():
 # ---------- outbox ----------
 OUTBOX_MAX_BYTES = 1024 * 1024
 
+def outbox_work_dir():
+    return os.path.join(HOME, "outbox-work")
+
 def fail_outbox(path, name, reason):
     typing_stop(name)
-    log(f"outbox rejected {name}: {reason}; moved to failed/")
     try:
-        os.replace(path, os.path.join(FAILED, name))
+        directory = os.open(FAILED, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+        try:
+            os.replace(path, name, dst_dir_fd=directory)
+        finally:
+            os.close(directory)
     except OSError:
-        _rm(path)
+        log(f"outbox rejected {name}: {reason}; could not move to failed/")
+    else:
+        log(f"outbox rejected {name}: {reason}; moved to failed/")
 
 def drain_outbox_once():
-    with private_open(os.path.join(OUTBOX, ".drain.lock"), "a") as lock:
+    directory = outbox_work_dir()
+    private_dir(directory)
+    with private_open(os.path.join(directory, ".drain.lock"), "a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        _drain_outbox_locked()
+        _drain_outbox_locked(directory)
 
-def _drain_outbox_locked():
-    for entry in sorted(os.listdir(OUTBOX)):
-        if not (entry.endswith(".json") or entry.endswith(".json.work")):
-            continue
-        name = entry[:-5] if entry.endswith(".work") else entry
-        path = os.path.join(OUTBOX, entry)
-        fd = None
+def read_reply(path, recovery):
+    # Private copies can grow slightly when the relay adds progress fields.
+    limit = OUTBOX_MAX_BYTES + (1024 if recovery else 0)
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
+        raise OutboxReject("non-regular, linked or oversized file")
+    if not recovery and time.time() - info.st_mtime < 0.5:
+        return None
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        opened = os.fstat(fd)
+        if not os.path.samestat(info, opened):
+            raise OutboxReject("file changed during claim")
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            raw = f.read(limit + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > limit or not os.path.samestat(info, os.lstat(path)):
+        raise OutboxReject("oversized or changed file")
+    r = json.loads(raw.decode("utf-8"))
+    if not isinstance(r, dict):
+        raise OutboxReject("expected JSON object")
+    if not recovery and {"sent_chars", "next_attempt", "media_sent"}.intersection(r):
+        raise OutboxReject("reserved progress fields")
+    # Validate every string before a send or progress write, including escaped surrogates.
+    json.dumps(r, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return r
+
+def validate_reply(r):
+    chat_id = r["chat_id"]
+    if isinstance(chat_id, str) and re.fullmatch(r"-?[0-9]+", chat_id):
+        chat_id = int(chat_id)
+    if type(chat_id) is not int or not outbox_chat_allowed(chat_id):
+        raise OutboxReject("unknown chat_id")
+    attached = r.get("media_path") is not None
+    uploaded = r.get("media_sent", False)
+    if type(uploaded) is not bool or ("media_sent" in r and not attached):
+        raise OutboxReject("invalid media_sent")
+    text = r.get("text")
+    if attached and text is None:
+        text = ""
+    if not isinstance(text, str) or len(text) > OUTBOX_MAX_BYTES or (not attached and not text.strip()):
+        raise OutboxReject("invalid or empty text")
+    if r.get("reply_to_message_id") is not None and type(r["reply_to_message_id"]) is not int:
+        raise OutboxReject("invalid reply_to_message_id")
+    follow = text if not attached or len(text) > MAX_CAPTION else ""
+    sent = r.get("sent_chars", 0)
+    if type(sent) is not int or not 0 <= sent <= len(follow) or (sent and attached and not uploaded):
+        raise OutboxReject("invalid sent_chars")
+    retry_at = r.get("next_attempt", 0)
+    if type(retry_at) not in (int, float) or not math.isfinite(retry_at):
+        raise OutboxReject("invalid next_attempt")
+    # Do not preserve arbitrary producer metadata in the private retry record.
+    for key in list(r):
+        if key not in ("chat_id", "text", "media_path", "media_type", "reply_to_message_id",
+                       "next_attempt", "sent_chars", "media_sent"):
+            del r[key]
+    return chat_id, text, follow, sent, uploaded, retry_at
+
+def _drain_outbox_locked(directory):
+    # Snapshot producer input onto a new, private inode before sending anything.
+    # An outbox writer can retain an open fd even after a rename into a private directory.
+    pending = {n for n in os.listdir(directory) if n.endswith(".json")}
+    fresh = {n for n in os.listdir(OUTBOX) if n.endswith((".json", ".json.work"))}
+    for name in sorted(pending | fresh):
+        work = os.path.join(directory, name)
+        source = os.path.join(OUTBOX, name)
+        recovery = name in pending
+        if recovery and name in fresh:
+            fail_outbox(source, name, "duplicate entry already claimed")
+        path = work if recovery else source
         try:
-            info = os.lstat(path)
-            if not stat.S_ISREG(info.st_mode):
-                raise ValueError("non-regular file")
-            if time.time() - info.st_mtime < 0.5:
+            if name.endswith(".work"):
+                raise OutboxReject("untrusted legacy work file")
+            r = read_reply(path, recovery)
+            if r is None:
                 continue
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_size > OUTBOX_MAX_BYTES:
-                raise ValueError("non-regular or oversized file")
-            work = os.path.join(OUTBOX, name + ".work")
-            if path != work and os.path.lexists(work):
-                raise ValueError("duplicate entry already claimed")
-            os.replace(path, work)
-            path = work
-            claimed = os.lstat(path)
-            if (claimed.st_dev, claimed.st_ino) != (info.st_dev, info.st_ino):
-                raise ValueError("file changed during claim")
-            with os.fdopen(fd, "rb") as f:
-                fd = None
-                raw = f.read(OUTBOX_MAX_BYTES + 1)
-            if len(raw) > OUTBOX_MAX_BYTES:
-                raise ValueError("oversized file")
-            r = json.loads(raw)
-            chat_id = int(r["chat_id"])
-            try:
-                media = outbox_media(r)
-            except OutboxReject as e:
-                fail_outbox(path, name, str(e))
+            chat_id, text, follow, sent, uploaded, retry_at = validate_reply(r)
+            if retry_at > time.time():
                 continue
-            if media and "text" not in r:
-                r["text"] = ""
-            text = "" if media and r.get("text") is None else str(r["text"])
-            if media:
-                if len(text) > OUTBOX_MAX_BYTES:
-                    raise ValueError("oversized text")
-            elif not text.strip() or len(text) > OUTBOX_MAX_BYTES:
-                raise ValueError("empty or oversized text")
+            media = None if uploaded else outbox_media(r)
         except FileNotFoundError:
             continue
-        except Exception as e:
+        except OutboxReject as e:
+            fail_outbox(path, name, str(e))
+            continue
+        except (ValueError, TypeError, KeyError, OverflowError, RecursionError, OSError) as e:
             fail_outbox(path, name, type(e).__name__)
             continue
-        finally:
-            if fd is not None:
-                os.close(fd)
-        if not outbox_chat_allowed(chat_id):
-            fail_outbox(path, name, "unknown chat_id")
-            continue
-        retry_at = r.get("next_attempt", 0)
-        if type(retry_at) not in (int, float) or (type(retry_at) is float and not math.isfinite(retry_at)):
-            fail_outbox(path, name, "invalid next_attempt")
-            continue
-        if retry_at > time.time():
-            continue
-        sent = r.get("sent_chars", 0)
-        # With media, text up to 1024 chars is the caption; longer text follows as a separate message.
-        follow = text if (not media or len(text) > MAX_CAPTION) else ""
-        if type(sent) is not int or not 0 <= sent <= len(follow):
-            fail_outbox(path, name, "invalid sent_chars")
-            continue
+        if not recovery:
+            atomic_json(work, r)
+            try:
+                os.unlink(source)
+            except OSError:
+                # Never send if the producer copy could be picked up a second time.
+                _rm(work)
+                log("could not remove outbox submission; skipped")
+                continue
+
         def progress(count):
             r["sent_chars"] = sent + count
-            atomic_json(path, r)
+            atomic_json(work, r)
+
         try:
-            if media and not r.get("media_sent"):
-                try:
-                    send_media(chat_id, media, "" if follow else text, r.get("reply_to_message_id"))
-                except OutboxReject as e:
-                    fail_outbox(path, name, str(e))
-                    continue
+            if media:
+                send_media(chat_id, media, "" if follow else text, r.get("reply_to_message_id"))
                 r["media_sent"] = True
-                atomic_json(path, r)
+                atomic_json(work, r)
             if follow.strip() and sent < len(follow):
-                first = not sent and not media
+                first = not sent and not media and not uploaded
                 send_text(chat_id, follow[sent:], r.get("reply_to_message_id") if first else None, progress)
             typing_stop(name)
-            os.remove(path)
+            os.remove(work)
             log(f"sent reply {name} chat_id={chat_id}" + (f" media={media['type']} size={media['size']}" if media else ""))
+        except OutboxReject as e:
+            fail_outbox(work, name, str(e))
         except TgError as e:
             if e.status == 429 or e.status == 0 or e.status >= 500:
                 log(f"reply {name} deferred: {e}")
                 r["next_attempt"] = time.time() + (e.retry_after or 5)
-                atomic_json(path, r)
+                atomic_json(work, r)
                 return
-            fail_outbox(path, name, f"Telegram {e.status}")
+            fail_outbox(work, name, f"Telegram {e.status}")
 
 def incoming_loop():
     while True:

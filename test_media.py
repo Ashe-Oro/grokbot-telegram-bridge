@@ -55,7 +55,7 @@ class Base(unittest.TestCase):
                          GROKBOT_WEBHOOK_URL="https://example.invalid/hook",
                          GROKBOT_MEMBER_LLM_API_KEY=FAKE_LLM_KEY, MEMBER_LLM_API_KEY="",
                          GROKBOT_ADMINS="", GROKBOT_ALLOWLIST="", GROKBOT_PAIRING_ONLY="0",
-                         GROKBOT_OUTBOX_CHATS="")
+                         GROKBOT_OUTBOX_CHATS="", GROKBOT_UPLOAD_DIR="", GROKBOT_UPLOAD_TIMEOUT="")
         env.start(); self.addCleanup(env.stop)
         relay.MEMBER_HISTORY = relay.collections.OrderedDict()
         relay.TYPING = {}
@@ -937,7 +937,7 @@ class TestOutboxSafety(Base):
                     return original(method, params, timeout)
                 with patch.object(relay, "tg", side_effect=flaky):
                     relay.drain_outbox_once()
-                    work = path + ".work"
+                    work = os.path.join(relay.outbox_work_dir(), "000.json")
                     with open(work) as f:
                         saved = json.load(f)
                     self.assertEqual(saved["sent_chars"], 4096)

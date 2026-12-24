@@ -32,7 +32,7 @@ class TestPermissions(unittest.TestCase):
                 pass
             self.assert_mode(relay.STATE, 0o600)
             self.assert_mode(relay.LOCK, 0o600)
-            # A stale, manually relaxed temp file must also be tightened before writing.
+            # A pre-existing temp name must be left alone.
             with open(relay.STATE + ".tmp", "w"):
                 pass
             os.chmod(relay.STATE + ".tmp", 0o644)
@@ -44,7 +44,7 @@ class TestPermissions(unittest.TestCase):
                 with relay.state() as s:
                     s["offset"] = 1
             self.assert_mode(relay.STATE, 0o600)
-            self.assertFalse(os.path.exists(relay.STATE + ".tmp"))
+            self.assert_mode(relay.STATE + ".tmp", 0o644)
 
     def test_runtime_dirs_created_and_existing_tightened(self):
         with umask(0o022):
