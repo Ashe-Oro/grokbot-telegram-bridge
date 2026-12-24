@@ -14,21 +14,20 @@ had open. We wanted the same with a Grok Bot.
 
 **Write a small bridge, don't fork a framework.** Hermes and OpenClaw both do Telegram, but
 they bring a whole agent runtime with them. Grok Bot already is the agent. All we needed was
-a pipe. A stdlib-only Python file is easy to read and audit, and has no dependencies to keep
-patched.
+a pipe. The relay and its configuration loader use only the Python standard library.
 
 **Long-poll instead of a Telegram webhook.** Telegram can push updates to a public HTTPS URL,
 but that means an open port, a certificate, and a server. `getUpdates` with a 25-second
 timeout needs none of that and runs fine on a box behind NAT.
 
 **Use a Grok Bot webhook routine as the "inbox."** Routines can be triggered by an HTTP POST
-with a Bearer key. Each Telegram message becomes one routine run, and the event JSON carries
+with a Bearer key. An eligible admin message can start a routine run, and the event JSON carries
 everything the bot needs, including the path to write its reply to.
 
 **Replies through files, not an API.** The bot and the bridge ran on the same persistent
 machine, so the simplest return path was a folder: the bot writes `outbox/<update_id>.json`
 and the bridge sends it. Write-to-`.tmp`-then-rename makes it atomic, and the half-second age
-check is extra insurance. The same folder lets any routine post proactively.
+check is extra insurance. The same folder lets routines post proactively to authorized destinations.
 
 **Private by default.** An allowlist plus pairing codes, similar to how
 OpenClaw handles strangers in DMs: unknown users get a code, the owner approves it. In groups, the
@@ -89,9 +88,8 @@ is actually using, which made the mismatch obvious.
 After disabling privacy mode on the right bot, group messages still didn't arrive. Telegram
 applies the privacy setting when the bot joins a group, so the bot had to be removed from
 the group and added back. After that, the next @mention was forwarded and the reply
-came back to the group. We added a log line for group messages that arrive but
-aren't addressed to the bot, so you can tell "Telegram isn't delivering" apart from "the
-relay is ignoring it."
+came back to the group. We initially logged ignored group updates. The relay now
+checks addressing before durable admission and silently drops unaddressed updates.
 
 ### Admins and members: a hard boundary, not a polite prompt
 
@@ -107,6 +105,6 @@ as admin.
 ## What we'd do next
 
 See the roadmap in [docs/SETUP.md](SETUP.md#roadmap-ideas): an opt-in all-messages
-group mode, rate limits, edits and media replies, and a relay that doesn't need a
-shared filesystem. Auto-restart, a keep-alive check, and a persistent typing
+group mode, rate limits, edits, and a relay that doesn't need a
+shared filesystem. Media replies and regular video intake are now available. Auto-restart, a keep-alive check, and a persistent typing
 indicator landed shortly after the first afternoon.

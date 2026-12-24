@@ -23,7 +23,7 @@ You own the Grok Bot Telegram bridge. Walk the human through setup on this alway
 
 Work from docs/SETUP-GUIDE.md, one step at a time. Before the repo is on disk, fetch only the current step's section from https://raw.githubusercontent.com/Ashe-Oro/grokbot-telegram-bridge/main/docs/SETUP-GUIDE.md (no GitHub login). After you download the repo with the public zip or an anonymous git clone (the guide's install step has both; neither needs a GitHub account), read the local file instead. Also read "Rules for secrets" before you collect any credential, "The two kinds of credentials" before Steps 2 and 3, and "Persist secrets across reboots" when you write those credentials down in Step 5. Confirm each step with the human before moving on, and keep a progress note in memory so you can resume.
 
-Hard rules: ask for every token and key through a hidden secret-request field, never in chat. Never print, log, or commit secrets. After each secret is submitted, persist it to the 0600 secrets file as in "Persist secrets across reboots"; a reboot wipes chat-provided environment secrets.
+Ask for every token and key through a hidden secret-request field. Never print, log, or commit secrets. Persist each submission using the private data file in "Persist secrets across reboots". Never source that file or add it to shell startup. Before granting admin access, verify the code and numeric user ID with the human as described in Step 8. Keep credentials outside the dedicated outgoing upload directory.
 
 Checklist:
 1. Confirm this chat and your name — https://github.com/Ashe-Oro/grokbot-telegram-bridge/blob/main/docs/SETUP-GUIDE.md#step-1-confirm-this-chat-and-your-name
@@ -47,7 +47,7 @@ and you don't host this on Vercel, Cloudflare, a VPS, or similar. The relay only
 makes outbound connections (it long-polls Telegram and POSTs to your bot's
 webhook), so there are no inbound ports, tunnels, or Tailscale.
 
-It is a small relay: one Python file using only the standard library, plus an
+The relay and configuration loader use the Python standard library, with an
 optional local speech-to-text helper for voice notes. There is no database.
 
 ### If you're a Grok Bot reading this
@@ -77,12 +77,12 @@ sequenceDiagram
     participant R as relay.py (your Grok Bot's computer)
     participant G as Grok Bot webhook routine
     participant L as Chat model (no tools)
-    U->>R: DM, @mention, photo, or voice note
+    U->>R: DM, @mention, photo, video, or voice note
     Note over R: pairing and roles, transcribe voice
     alt sender is an admin
         R->>G: POST event JSON (role: admin)
         G-->>R: write reply to outbox/
-    else sender is a member
+    else member sending supported content
         R->>L: plain chat completion (text and photo only)
         L-->>R: reply text
     end
@@ -93,43 +93,46 @@ sequenceDiagram
 
 - **Multiplayer DMs and groups.** One Grok Bot, many people. Anyone you approve
   can talk to it in a private chat or in a shared group.
-- **Mention or reply in groups.** The bridge answers a group message only when
-  someone @mentions the bot or replies to it, and only if that person is
-  approved.
+- **Mention or reply in groups.** The bridge processes addressed group messages
+  (mentions, targeted commands and replies to the bot). Unknown senders get a pairing code.
 - **Bounded work and durable delivery.** Heavy work uses two admin and two member
   slots by default. Webhook failures stay queued for retry with a stable idempotency
   key; the receiver must suppress duplicates before starting tools. See
   [delivery and resource limits](docs/SETUP.md#delivery-and-resource-limits).
-- **Allowlist and pairing codes.** Strangers get a short code, not access. You
-  approve them on the machine or with `/approve` in Telegram.
+- **Allowlist and pairing codes.** Strangers get a 16-character hexadecimal
+  pairing code, not access. You approve them on the machine or with `/approve`
+  in Telegram. Approving someone as admin on the machine requires the matching
+  numeric `--user-id`.
 - **Admin and member roles, with a hard boundary.** See [Roles](#roles) below.
-- **Photos.** Downloaded to disk so the bot can look at the image.
-- **Incoming videos.** Regular Telegram videos are saved to disk and forwarded
-  to admins so the bot can open the file.
-- **Voice notes.** Transcribed locally with faster-whisper; the bot sees the
-  transcript.
+- **Photos.** Admins' photos are downloaded to disk so the bot can look at the
+  image. Eligible member JPEG/PNG photos can go to the no-tools chat model when
+  vision is enabled.
+- **Incoming videos.** For admins, the relay saves regular Telegram videos and sends
+  the local path to the webhook. Members get a refusal before download.
+- **Voice notes.** Transcribed locally with faster-whisper. Admins see the
+  transcript in the webhook event; members get the transcript as chat text.
 - **Outgoing media.** An outbox reply can attach a local photo, video, document,
-  or audio file, with optional caption text. Text-only replies still work as
-  before.
+  or audio file, with optional caption text. Text-only replies use the same destination checks.
 - **Persistent typing indicator.** Telegram's "typing..." refreshes until the
   reply is sent, or until a configurable cap (default 180s).
-- **Auto-restart.** A watchdog restarts the relay if it crashes. On the Grok Bot
+- **Auto-restart.** `supervise.sh` restarts the relay if it crashes. On the Grok Bot
   computer, a scheduled keep-alive routine runs `ensure.sh` after a reboot.
-- **Proactive messages.** Any routine on the same bot can post to a chat by
+- **Proactive messages.** Any routine on the same bot can post to an authorized chat by
   writing a file to `outbox/`.
 
 ## Roles
 
 The person who hosts the bot sets the first admin — put your Telegram user id in
 `GROKBOT_ADMINS` when you configure it (bootstrap only; existing roles survive
-restarts), or approve your own pairing code with
-`python3 approve.py <CODE> --admin`. The first person to message the bot is
+restarts), or check `python3 approve.py --list` against the code and numeric
+ID in your pairing DM and run `python3 approve.py <CODE> --admin --user-id <id>`. The first person to message the bot is
 **not** made an admin automatically. Everyone else is approved as a **member**.
 You can change a role later.
 
 | | Admin | Member (the default) |
 |---|---|---|
 | Chat (text, photos, voice notes) and get a reply | yes, via the full Grok Bot | yes, via a plain no-tools model call |
+| Regular videos | saved for the webhook | refused before download |
 | Tools, the host computer, files, processes, routines, settings | whatever the bot can do | **no** |
 | `/approve`, `/promote`, `/demote` | yes | no |
 | `/whoami` | yes | yes |
@@ -140,7 +143,7 @@ no tools, no function calling, and no file or shell access.
 
 ### Approving people from Telegram
 
-Commands go to the bridge, not to the Grok Bot, and only an admin can use them.
+The bridge handles role commands locally. Only admins can change roles or approve people.
 
 - **In a DM** with the bot: `/approve CODE`
 - **In a group:** `/approve@BotName CODE`, or reply to one of the bot's messages
@@ -174,9 +177,8 @@ machine, and `ffmpeg` if you want voice notes. Full detail is in
    `GROKBOT_MEMBER_LLM_API_KEY` (if you use member chat; an xAI API key by
    default, any OpenAI-compatible endpoint works) to
    `/workspace/.secrets/grokbot-telegram.env` (mode 0600, directory 0700).
-   `start.sh` loads that file. Also append `[ -f FILE ] && . FILE` to
-   `~/.bashrc` so interactive sessions have the variables; the keep-alive
-   routine is non-interactive and does not read `.bashrc`. Put your own
+   The relay reads it as data during both startup and `--check`. Never source
+   it. Use mode 0600 for `.env` too. Put your own
    Telegram user id in `GROKBOT_ADMINS` (that is how the first admin is set;
    `.env` is still fine for non-secret settings). See
    [docs/SETUP-GUIDE.md](docs/SETUP-GUIDE.md#persist-secrets-across-reboots)
@@ -184,18 +186,55 @@ machine, and `ffmpeg` if you want voice notes. Full detail is in
    the settings. For voice notes: `sudo apt install ffmpeg`, then
    `python3 -m venv .venv-asr && .venv-asr/bin/pip install -r requirements-asr.txt`.
 4. **Start.** `python3 relay.py --check` then `./start.sh`. Logs go to
-   `relay.log`. `./stop.sh` stops it. After a reboot, a scheduled Grok Bot
+   `relay.log`. `./stop.sh` requests shutdown. After a reboot, a scheduled Grok Bot
    routine can run [examples/keepalive-routine.md](examples/keepalive-routine.md)
    so the bridge comes back on its own, using the secrets file.
 5. **Pair people.** Message the bot; if you are not approved yet it replies
-   with a pairing code. Approve with `python3 approve.py <CODE>` (member, the
-   default) or, as an admin, `/approve CODE` in Telegram. `/whoami` prints your
-   user id, the chat id, and your role.
+   with a 16-character pairing code and your numeric user id. Approve with
+   `python3 approve.py <CODE>` (member, the default) or, to make someone an
+   admin from the host, `python3 approve.py <CODE> --admin --user-id <id>`
+   after checking the code and id against `python3 approve.py --list`. An
+   existing admin can also send `/approve CODE` in Telegram. `/whoami` prints
+   your user id, the chat id, and your role.
 
 Optional: if you self-host the relay on some other Linux machine that has
 systemd, there is an example unit at
 [examples/grokbot-telegram-bridge.service](examples/grokbot-telegram-bridge.service).
 The intended setup on your Grok Bot's computer does not need it.
+
+## Configuration
+
+All settings are environment variables. Nonempty process-environment values
+override `.env`. Startup and `python3 relay.py --check` then read the optional
+secrets file as data (default `/workspace/.secrets/grokbot-telegram.env`, or
+`GROKBOT_SECRETS_FILE`). Never source `.env` or the secrets file. Credential
+files must be regular files owned by the relay user, mode `0600` or `0400`,
+with no symlinks or extra hard links. An unsafe `.env` also blocks `start.sh`,
+`supervise.sh`, `ensure.sh`, `stop.sh`, and `approve.py`.
+
+| Variable | Required | Purpose |
+|---|---|---|
+| `TELEGRAM_BOT_TOKEN` | yes | BotFather token. Never commit a real token; `.env.example` leaves this blank |
+| `GROKBOT_WEBHOOK_URL` | to forward | The routine's webhook URL |
+| `GROKBOT_WEBHOOK_KEY` | to forward | Sent as `Authorization: Bearer <key>` |
+| `GROKBOT_ADMINS` | first admin | Bootstrap new admin user ids; existing roles survive restarts |
+| `GROKBOT_ALLOWLIST` | no | User ids added as members from the start |
+| `GROKBOT_MEMBER_LLM_API_KEY` | for members | API key for the members' no-tools chat model |
+| `GROKBOT_MEMBER_LLM_BASE_URL` | no | OpenAI-compatible base URL (default `https://api.x.ai/v1`) |
+| `GROKBOT_MEMBER_LLM_MODEL` | no | Chat model (default `grok-4.3`) |
+| `GROKBOT_DATA_DIR` | no | Where `state.json`, `outbox/`, `media/`, and logs live (default: this folder) |
+| `GROKBOT_SECRETS_FILE` | no | Absolute path of the optional credentials file |
+| `GROKBOT_UPLOAD_DIR` | no | Dedicated absolute upload directory (default: `uploads/` under the data directory) |
+| `GROKBOT_UPLOAD_TIMEOUT` | no | Positive integer socket timeout in seconds per upload (ASCII digits only, default 300) |
+| `GROKBOT_OUTBOX_CHATS` | no | Extra numeric outbox destinations, comma or space separated |
+| `GROKBOT_PAIRING_ONLY` | no | `1` disables webhook delivery even when URL and key are set |
+| `GROKBOT_ASR_PYTHON` | no | Python in the faster-whisper venv (default `./.venv-asr/bin/python`) |
+| `GROKBOT_TYPING_MAX` | no | Seconds to keep refreshing "typing..." (default 180) |
+
+The rest of the settings, including ASR limits, worker counts, and media
+quotas, are listed in [.env.example](.env.example) and
+[docs/SETUP.md](docs/SETUP.md). Keep tokens and keys out of git, chat, logs,
+and the upload directory.
 
 ## Security
 
@@ -220,34 +259,74 @@ caption. `media_type` is optional (`photo`, `video`, `document`, or `audio`); if
 you omit it, the relay infers the type from the file extension.
 
 ```json
-{"chat_id": -1001234567890, "media_path": "/path/to/clip.mp4"}
+{"chat_id": -1001234567890, "media_path": "/path/to/data/uploads/clip.mp4"}
 ```
 
 ```json
-{"chat_id": -1001234567890, "text": "Here is the clip.", "media_path": "/path/to/clip.mp4", "media_type": "video"}
+{"chat_id": -1001234567890, "text": "Here is the clip.", "media_path": "/path/to/data/uploads/clip.mp4", "media_type": "video"}
 ```
 
-- `media_path` must be an existing regular file. Missing files, directories,
-  symlinks, and empty files are rejected and moved to `outbox/failed/`.
-- Uploads use Telegram's `sendPhoto`, `sendVideo`, `sendDocument`, or
-  `sendAudio`. A photo over 10 MB is sent as a document. Files over 50 MB are
-  rejected. The 20 MB limit still applies only to files downloaded from Telegram.
-- Captions longer than 1024 characters send the file without a caption, then the
-  full text as a separate message.
-- Destination checks, retries, and atomic writes are the same as for text
-  replies. If the file was sent and a follow-up text fails temporarily, the retry
-  sends only the remaining text.
+- Destinations for both text and media are currently approved user ids, groups
+  where a current admin has addressed the bot since upgrade, or numeric ids
+  listed in `GROKBOT_OUTBOX_CHATS`. Prior chat sightings grant no access.
+  Demoting or removing an admin clears that admin's group associations.
+  Explicit `GROKBOT_OUTBOX_CHATS` entries remain allowed after role changes.
+- Use an absolute path under `uploads/` in the bridge data directory or under
+  `GROKBOT_UPLOAD_DIR`. Copy only intended attachments there. Keep secrets and
+  inbound downloads separate. A tree containing the code directory, data
+  directory, `.env` or active secrets path is ineligible for uploads.
+  The relay rejects empty or non-regular files, traversal, multiple hard
+  links and symlinks anywhere in the path.
+- The relay selects `sendPhoto`, `sendVideo`, `sendDocument` or `sendAudio`.
+  Photos over 10 MiB go as documents. The relay caps uploads at 50 MiB
+  and Telegram downloads at 20 MiB.
+- Captions over 1024 characters follow the attachment as separate text.
+  Once upload progress is saved, text retries no longer need the file.
+  A lost acknowledgment or crash before progress is saved can duplicate
+  **either** the file or a text chunk.
+- Use a nonblank string for text-only replies and an integer for
+  `reply_to_message_id` if supplied. Omit `media_sent`, `sent_chars` and
+  `next_attempt`. See [outbox recovery](SECURITY.md#outbox-authorization-and-recovery)
+  if rejected entries cannot move to `outbox/failed/`.
 
-Incoming regular videos are saved under `media/<update_id>/` and forwarded to
-admins with `kind: "document"` and the absolute `media_path`.
+Incoming regular videos from admins are stored under `media/<update_id>/`.
+The webhook receives `kind: "document"` and the absolute `media_path`.
+
+## Upgrading
+
+1. Drain pending work with the old version if safe. Otherwise review pending
+   jobs and replies privately. Stop the old relay and verify it exited.
+   Unmarked legacy jobs and old `.json.work` files go to their respective
+   `failed/` directories. Check what Telegram already received before
+   resubmitting any unsent parts as fresh JSON.
+2. Check `.env` **before using the new scripts, including `stop.sh`**.
+   Mode 0644 blocks them. Verify ownership and use `chmod 600 .env` on a
+   trusted regular file. Use paths without symlinks for credentials and
+   uploads, including parents such as the data directory for default uploads.
+   Remove old secrets-file hooks from `~/.bashrc`, check
+   [credential syntax](docs/SETUP-GUIDE.md#persist-secrets-across-reboots)
+   and rotate exposed credentials. If set, `GROKBOT_UPLOAD_TIMEOUT` must be
+   a positive integer in seconds written with ASCII digits only (default
+   `300`). Run `python3 relay.py --check` and restart with `./start.sh`.
+3. Update routine prompts to stage outgoing files in the new directory.
+   Keep `outbox-work/` relay-only and clean up staged uploads yourself.
+   For both text and media, use currently approved DM users or groups where a
+   current admin has addressed the bot since upgrade. Prior sightings confer
+   no access. Use `GROKBOT_OUTBOX_CHATS` for explicit exceptions, including
+   proactive group delivery. Review [security and retention](SECURITY.md).
 
 ## Release notes
 
 ### December 24, 2026
 
 The outbox can send photos, videos, documents, and audio, not only text.
-Incoming regular Telegram videos are saved instead of being dropped. See
-[CHANGELOG.md](CHANGELOG.md) and [Sending photos, videos, and files](#sending-photos-videos-and-files).
+Admins' regular Telegram videos are saved. The same day's security hardening
+confines uploads to `uploads/` or `GROKBOT_UPLOAD_DIR`, checks outbox
+destinations for both text and media, binds queued jobs to roles, filters
+unaddressed group traffic, parses credential files as private data, and
+requires verified admin pairing. Existing installs should follow
+[Upgrading](#upgrading). See [CHANGELOG.md](CHANGELOG.md) and
+[Sending photos, videos, and files](#sending-photos-videos-and-files).
 
 ## Docs
 

@@ -6,10 +6,12 @@ transcriber.py (faster-whisper in a separate venv) in a long-lived subprocess.
 Outbox replies may attach a local photo, video, document or audio file.
 
 Configuration comes from environment variables (see .env.example).
-Secrets come only from the environment; nothing secret is logged or saved.
+Credential files are read as private data by bridge_config.
 """
-import base64, collections, fcntl, http.client, json, math, os, re, secrets, select, shutil, stat, subprocess, sys, threading, time, urllib.error, urllib.request
+import base64, collections, errno, fcntl, http.client, json, math, os, re, secrets, select, shutil, stat, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 from contextlib import contextmanager
+import bridge_config
+from bridge_config import load_dotenv, load_secrets, open_nofollow
 
 os.umask(0o077)                    # also covers library use and approve.py
 
@@ -38,40 +40,18 @@ ASR_TIMEOUT = int(os.environ.get("GROKBOT_ASR_TIMEOUT") or "90")
 TYPING_MAX = float(os.environ.get("GROKBOT_TYPING_MAX") or "180")
 _BOT_URL_RE = re.compile(r"/bot[0-9]+:[A-Za-z0-9_-]+")
 
-def load_dotenv(path=None):
-    """Load KEY=VALUE lines from .env next to this file. Existing environment variables win.
-    Values are never printed."""
-    path = path or os.path.join(CODE_DIR, ".env")
-    try:
-        with open(path) as f:
-            lines = f.read().splitlines()
-            readable = os.fstat(f.fileno()).st_mode & 0o044
-    except FileNotFoundError:
-        return
-    for line in lines:
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        k = k.strip()
-        if k.startswith("export "):
-            k = k[7:].strip()
-        v = v.strip()
-        if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
-            v = v[1:-1]
-        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) and k not in os.environ:
-            os.environ[k] = v
-    if readable:
-        log("warning: .env is group- or other-readable; run chmod 600 .env")
-
 def private_dir(path):
     os.makedirs(path, mode=0o700, exist_ok=True)
-    os.chmod(path, 0o700)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
 
 def private_open(path, mode):
     """Set permissions before writing, including when the file already exists."""
     flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if "a" in mode else os.O_TRUNC)
-    fd = os.open(path, flags, 0o600)
+    fd = os.open(path, flags | os.O_NOFOLLOW, 0o600)
     try:
         os.fchmod(fd, 0o600)
         return os.fdopen(fd, mode)
@@ -80,12 +60,16 @@ def private_open(path, mode):
         raise
 
 def atomic_json(path, value, indent=None):
-    tmp = path + ".tmp"
-    with private_open(tmp, "w") as f:
-        json.dump(value, f, ensure_ascii=False, indent=indent)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".bridge-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(value, f, ensure_ascii=False, indent=indent)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        _rm(tmp)
+        raise
     fd = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(fd)
@@ -97,6 +81,9 @@ def secure_runtime():
                  os.path.join(HOME, "incoming", "failed"), os.path.join(HOME, "jobs"),
                  os.path.join(HOME, "jobs", "failed")):
         private_dir(path)
+    private_dir(outbox_work_dir())
+    if not os.environ.get("GROKBOT_UPLOAD_DIR"):
+        private_dir(upload_dir())
     # Only media is traversed; do not chmod the code or a shared data tree recursively.
     for root, _, names in os.walk(MEDIA):
         private_dir(root)
@@ -137,7 +124,7 @@ def log(msg):
 ROLES = ("admin", "member")
 
 def _blank():
-    return {"offset": 0, "allowlist": [], "roles": {}, "pending": {}, "seen_chats": []}
+    return {"offset": 0, "allowlist": [], "roles": {}, "pending": {}, "admin_groups": {}}
 
 def _migrate_roles(s):
     """Pre-roles state had only an allowlist (everyone fully trusted). Make the first
@@ -225,7 +212,7 @@ def seed_allowlist(raw=None, admins_raw=None):
             "Set GROKBOT_ADMINS or run: python3 approve.py --role <user_id> admin")
     return added
 
-def approve_code(code, role="member", actor=None):
+def approve_code(code, role="member", actor=None, expected_uid=None):
     """Approve a pending code's user with a role (default member; an existing role is only
     changed if role is given explicitly as admin). Returns the pending dict or None."""
     assert role in ROLES
@@ -233,8 +220,11 @@ def approve_code(code, role="member", actor=None):
     with state() as s:
         if actor is not None and role_of(s, actor) != "admin":
             raise PermissionError(ADMIN_ONLY_REPLY)
-        p = s["pending"].pop(code, None)
+        p = s["pending"].get(code)
+        if p and expected_uid is not None and p["user_id"] != expected_uid:
+            return None
         if p:
+            del s["pending"][code]
             cur = role_of(s, p["user_id"])
             s["roles"][str(p["user_id"])] = "admin" if "admin" in (cur, role) else "member"
             p["role"] = s["roles"][str(p["user_id"])]
@@ -253,6 +243,7 @@ def set_role(uid, role, actor=None):
             return True, f"User {uid} is already {role}."
         if cur == "admin" and sum(1 for r in s["roles"].values() if r == "admin") <= 1:
             return False, "Can't demote the last admin."
+        s["admin_groups"].pop(str(uid), None)
         s["roles"][str(uid)] = role
         return True, f"User {uid} is now {role}."
 
@@ -260,6 +251,7 @@ def remove_user(uid):
     with state() as s:
         if role_of(s, uid) == "admin" and sum(1 for r in s["roles"].values() if r == "admin") <= 1:
             return False
+        s["admin_groups"].pop(str(uid), None)
         s["roles"].pop(str(uid), None)
         s["allowlist"] = [u for u in s["allowlist"] if u != uid]
         return True
@@ -309,7 +301,6 @@ def send_text(chat_id, text, reply_to=None, progress=None):
         tg("sendMessage", p, timeout=20)
         if progress:
             progress(min(i + MAX_TEXT, len(text)))
-        remember_chat(chat_id)
 
 SEND_MEDIA = {"photo": ("sendPhoto", "photo"), "video": ("sendVideo", "video"),
               "document": ("sendDocument", "document"), "audio": ("sendAudio", "audio")}
@@ -319,59 +310,71 @@ MEDIA_EXT_TYPES = {".jpg": "photo", ".jpeg": "photo", ".png": "photo", ".webp": 
 class OutboxReject(Exception):
     """A bad outbox reply; the message is a short reason safe to log."""
 
-def outbox_media(r):
-    """Validate the optional media_path/media_type of an outbox reply.
-    Returns None for text-only replies, else dict(path, type, size, name)."""
-    if "media_path" not in r or r["media_path"] is None:
-        if r.get("media_type") is not None:
-            raise OutboxReject("media_type without media_path")
-        return None
-    path = r["media_path"]
-    if not isinstance(path, str) or not path.strip():
-        raise OutboxReject("invalid media_path")
+def upload_dir():
+    return os.environ.get("GROKBOT_UPLOAD_DIR") or os.path.join(HOME, "uploads")
+
+def upload_timeout():
+    raw = os.environ.get("GROKBOT_UPLOAD_TIMEOUT") or "300"
     try:
-        info = os.lstat(path)
+        seconds = int(raw) if re.fullmatch(r"[0-9]+", raw) else 0
+        if 1 <= seconds <= threading.TIMEOUT_MAX:
+            return seconds
+    except ValueError:
+        pass
+    raise OutboxReject("GROKBOT_UPLOAD_TIMEOUT must be a positive integer within the platform timeout range "
+                       "(ASCII digits only)")
+
+@contextmanager
+def open_attachment(path):
+    root = upload_dir().rstrip("/")
+    # Compare whole components. A trusted data path may itself have a linked
+    # parent. Credential paths cannot use links and need not exist yet.
+    protected = (HOME, CODE_DIR, os.path.realpath(HOME), os.path.realpath(CODE_DIR),
+                 bridge_config.DOTENV_PATH, os.path.abspath(bridge_config.secrets_path()))
+    if (not isinstance(path, str) or not root or not os.path.isabs(root) or root.startswith("//")
+            or not path.startswith(root + "/") or ".." in path.split("/")
+            or any(os.path.commonpath((root, p)) == os.path.normpath(root) for p in protected)):
+        raise OutboxReject("media_path must be under the dedicated upload directory")
+    try:
+        path.encode("utf-8")
+        fd = open_nofollow(path)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise OutboxReject("media_path is not a regular file with a single link")
+            if info.st_size > MAX_UPLOAD:
+                raise OutboxReject(f"media file is {info.st_size} bytes, over Telegram's 50 MB upload limit")
+            if not info.st_size:
+                raise OutboxReject("media file is empty")
+            yield fd, info.st_size
+        finally:
+            os.close(fd)
     except FileNotFoundError:
         raise OutboxReject("media_path does not exist") from None
     except (OSError, ValueError) as e:
+        if getattr(e, "errno", None) == errno.ELOOP:
+            raise OutboxReject("media_path is a symlink") from None
         raise OutboxReject(f"media_path unreadable ({type(e).__name__})") from None
-    if stat.S_ISLNK(info.st_mode):
-        raise OutboxReject("media_path is a symlink")
-    if not stat.S_ISREG(info.st_mode):
-        raise OutboxReject("media_path is not a regular file")
-    mtype = r.get("media_type")
-    if mtype is None:
-        mtype = MEDIA_EXT_TYPES.get(os.path.splitext(path)[1].lower(), "document")
-    if mtype not in SEND_MEDIA:
-        raise OutboxReject("invalid media_type")
-    if mtype == "photo" and info.st_size > MAX_PHOTO_UPLOAD:
-        mtype = "document"          # Telegram rejects photos over 10 MB
-    if info.st_size > MAX_UPLOAD:
-        raise OutboxReject(f"media file is {info.st_size} bytes, over Telegram's 50 MB upload limit")
-    if info.st_size == 0:
-        raise OutboxReject("media file is empty")
-    return {"path": path, "type": mtype, "size": info.st_size, "name": os.path.basename(path)}
+
+def outbox_media(r):
+    path, mtype = r.get("media_path"), r.get("media_type")
+    if path is None:
+        if mtype is not None:
+            raise OutboxReject("media_type without media_path")
+        return None
+    with open_attachment(path) as (_, size):
+        if mtype is None:
+            mtype = MEDIA_EXT_TYPES.get(os.path.splitext(path)[1].lower(), "document")
+        if not isinstance(mtype, str) or mtype not in SEND_MEDIA:
+            raise OutboxReject("invalid media_type")
+        if mtype == "photo" and size > MAX_PHOTO_UPLOAD:
+            mtype = "document"
+        return {"path": path, "type": mtype, "size": size, "name": os.path.basename(path)}
 
 def read_media_bytes(media):
-    """Open without following symlinks and re-check type and size at send time."""
-    try:
-        fd = os.open(media["path"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError as e:
-        raise OutboxReject(f"media_path unreadable ({type(e).__name__})") from None
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise OutboxReject("media_path is not a regular file")
-        if info.st_size > MAX_UPLOAD:
-            raise OutboxReject(f"media file is {info.st_size} bytes, over Telegram's 50 MB upload limit")
-        if info.st_size == 0:
-            raise OutboxReject("media file is empty")
-        with os.fdopen(fd, "rb") as f:
-            fd = None
+    with open_attachment(media["path"]) as (fd, _):
+        with os.fdopen(fd, "rb", closefd=False) as f:
             data = f.read(MAX_UPLOAD + 1)
-    finally:
-        if fd is not None:
-            os.close(fd)
     if len(data) > MAX_UPLOAD:
         raise OutboxReject("media file over Telegram's 50 MB upload limit")
     if not data:
@@ -381,7 +384,7 @@ def read_media_bytes(media):
 def tg_upload(method, params, file_field, filename, data, timeout=300):
     token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
     boundary = "----grokbot" + secrets.token_hex(16)
-    safe_name = re.sub(r'[^A-Za-z0-9._-]', "_", filename) or "file"
+    safe_name = "".join(c if c.isalnum() or c in "._-" else "_" for c in filename) or "file"
     parts = []
     for k, v in params.items():
         if v is None:
@@ -389,15 +392,15 @@ def tg_upload(method, params, file_field, filename, data, timeout=300):
         parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n'.encode()
                      + str(v).encode("utf-8") + b"\r\n")
     parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{file_field}"; '
-                 f'filename="{safe_name}"\r\nContent-Type: application/octet-stream\r\n\r\n'.encode()
-                 + data + b"\r\n")
-    parts.append(f"--{boundary}--\r\n".encode())
-    body = b"".join(parts)
+                 f'filename="{safe_name}"\r\nContent-Type: application/octet-stream\r\n\r\n'.encode())
+    # urllib accepts an iterable with explicit Content-Length. Avoid copying the file
+    # into a second multipart buffer or relying on chunked transfer support.
+    parts.extend((data, f"\r\n--{boundary}--\r\n".encode()))
     try:
         req = urllib.request.Request(
-            f"https://api.telegram.org/bot{token}/{method}", data=body,
+            f"https://api.telegram.org/bot{token}/{method}", data=parts,
             headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
-                     "Content-Length": str(len(body))})
+                     "Content-Length": str(sum(map(len, parts)))})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
     except urllib.error.HTTPError as e:
@@ -420,27 +423,30 @@ def tg_upload(method, params, file_field, filename, data, timeout=300):
     return rbody["result"]
 
 def send_media(chat_id, media, caption, reply_to=None):
-    method, field = SEND_MEDIA[media["type"]]
+    timeout = upload_timeout()
     data = read_media_bytes(media)
+    media["size"] = len(data)
+    if media["type"] == "photo" and len(data) > MAX_PHOTO_UPLOAD:
+        media["type"] = "document"
+    method, field = SEND_MEDIA[media["type"]]
     p = {"chat_id": chat_id, "caption": caption or None}
     if reply_to:
         p["reply_to_message_id"] = reply_to
         p["allow_sending_without_reply"] = "true"
     if media["type"] == "video":
         p["supports_streaming"] = "true"
-    result = tg_upload(method, p, field, media["name"], data)
-    remember_chat(chat_id)
+    result = tg_upload(method, p, field, media["name"], data, timeout=timeout)
     return result.get("message_id") if isinstance(result, dict) else None
-
-def remember_chat(chat_id):
-    with state() as s:
-        if int(chat_id) not in s["seen_chats"]:
-            s["seen_chats"].append(int(chat_id))
 
 def outbox_chat_allowed(chat_id):
     extra = parse_allowlist(os.environ.get("GROKBOT_OUTBOX_CHATS"), "GROKBOT_OUTBOX_CHATS")
+    if chat_id in extra:
+        return True
     with state(write=False) as s:
-        return chat_id in s["seen_chats"] or role_of(s, chat_id) is not None or chat_id in extra
+        if chat_id > 0:
+            return role_of(s, chat_id) is not None
+        return any(chat_id in groups and role_of(s, uid) == "admin"
+                   for uid, groups in s["admin_groups"].items())
 
 def chat_action(chat_id, action="typing"):
     try:
@@ -458,7 +464,7 @@ AUD_EXT = {"audio/ogg": ".ogg", "audio/mpeg": ".mp3", "audio/mp4": ".m4a", "audi
 
 def _ext(name, mime, table, default):
     e = os.path.splitext(name or "")[1].lower()
-    if re.fullmatch(r"\.[a-z0-9]{1,5}", e or ""):
+    if e in table.values() or (table is IMG_EXT and e == ".jpeg"):
         return e
     return table.get((mime or "").lower(), default)
 
@@ -643,6 +649,9 @@ def forward(event):
         log(f"webhook invalid URL update_id={event['update_id']}")
         return False
     for attempt in range(3):
+        with state(write=False) as s:
+            if role_of(s, event["user_id"]) != "admin":
+                return False
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
                 log(f"forwarded update_id={event['update_id']} status={r.status}")
@@ -674,31 +683,33 @@ def incoming_notice(event, text):
     except Exception as e:
         log(f"incoming notice failed update_id={event['update_id']}: {type(e).__name__}")
 
+def role_change_notice(update_id, chat_id, uid, mid, current_role):
+    # Never announce role changes to a group or contact a removed account.
+    if current_role in ROLES and chat_id == uid and uid > 0:
+        incoming_notice({"update_id": update_id, "chat_id": chat_id, "message_id": mid},
+                        "Your role changed, so I stopped processing this message. "
+                        "Check for prior delivery and use /whoami before deciding whether to resend.")
+
 def deliver_incoming(path, record):
     event = record["event"]
     if pairing_only():
         return False
     with state(write=False) as s:
         role = role_of(s, event["user_id"])
-    if role == "member":
-        slot = job_slot("member")
-        if not slot.acquire(blocking=False):
-            return False
-        try:
-            member_event_reply(event)
+    if role == "admin":
+        if forward(event):
             os.unlink(path)
-            typing_stop(f"{event['update_id']}.json")
             return True
-        finally:
-            slot.release()
+        # Authorization may have changed between HTTP attempts. Don't promise a retry.
+        with state(write=False) as s:
+            role = role_of(s, event["user_id"])
     if role != "admin":
         log(f"incoming authorization revoked update_id={event['update_id']}; removed")
         _rm(path)
         typing_stop(f"{event['update_id']}.json")
+        role_change_notice(event["update_id"], event["chat_id"], event["user_id"],
+                           event.get("message_id"), role)
         return False
-    if forward(event):
-        os.unlink(path)
-        return True
     record["attempts"] += 1
     typing_stop(f"{event['update_id']}.json")
     if record["attempts"] >= INCOMING_ATTEMPTS or time.time() - record["created"] > 86400:
@@ -841,17 +852,23 @@ def member_reply_text(chat_id, first_name, text, image_path=None):
     return reply, "ok"
 
 def _member_job(upd_id, chat_id, mid, first_name, text, image_path, name, uid=None):
+    def still_member():
+        if uid is None:
+            return True
+        with state(write=False) as s:
+            current = role_of(s, uid)
+        if current == "member":
+            return True
+        role_change_notice(upd_id, chat_id, uid, mid, current)
+        return False
+
     t0 = time.time()
     try:
-        if uid is not None:
-            with state(write=False) as s:
-                if role_of(s, uid) is None:
-                    return
+        if not still_member():
+            return
         reply, status = member_reply_text(chat_id, first_name, text, image_path)
-        if uid is not None:
-            with state(write=False) as s:
-                if role_of(s, uid) is None:
-                    return
+        if not still_member():
+            return
         try:
             send_text(chat_id, reply, mid)
         except TgError as e:
@@ -861,18 +878,6 @@ def _member_job(upd_id, chat_id, mid, first_name, text, image_path, name, uid=No
         log(f"member reply error update_id={upd_id}: {type(e).__name__}")
     finally:
         typing_stop(name)
-
-def member_event_reply(event):
-    text = event["text"].replace("; the audio file is at media_path", "")
-    path = event.get("media_path") if event.get("kind") == "photo" else None
-    if path and not (os.path.isfile(path) and os.path.getsize(path) <= vision_limit() and
-                     member_llm_config()["vision"] and VISION_MIME.get(os.path.splitext(path)[1].lower())):
-        text = "[sent a photo I can't view] " + text
-        path = None
-    name = f"member-{event['update_id']}"
-    typing_start(name, event["chat_id"])
-    _member_job(event["update_id"], event["chat_id"], event.get("message_id"),
-                event.get("first_name"), text, path, name, event["user_id"])
 
 def run_member_job(*args):
     _member_job(*args)          # handle() already owns a bounded worker slot
@@ -896,7 +901,7 @@ def jobs_dir():
     private_dir(os.path.join(directory, "failed"))
     return directory
 
-def queue_update(bot, upd):
+def queue_update(bot, upd, role):
     with JOB_LOCK:
         directory = jobs_dir()
         uid = upd["update_id"]
@@ -909,13 +914,13 @@ def queue_update(bot, upd):
             raise RuntimeError("work queue full")
         if len(json.dumps(upd).encode()) > OUTBOX_MAX_BYTES:
             raise ValueError("oversized update")
-        atomic_json(path, {"update": upd, "attempts": 0, "next_attempt": 0})
+        atomic_json(path, {"update": upd, "role": role, "attempts": 0, "next_attempt": 0})
     dispatch_jobs(bot)
 
 def _update_job(bot, path, record, slot):
     uid = record["update"]["update_id"]
     try:
-        bot._handle(record["update"])
+        bot._handle(record["update"], record["role"])
         with state() as s:
             s["completed_updates"] = (s.get("completed_updates", []) + [uid])[-2048:]
         os.unlink(path)
@@ -953,11 +958,13 @@ def dispatch_jobs(bot):
                 record = json.load(f)
             if record["next_attempt"] > time.time():
                 continue
-            user = (record["update"].get("message") or {}).get("from") or {}
-            with state(write=False) as s:
-                role = role_of(s, user.get("id"))
-            lane = "member" if role == "member" else "admin"
-            slot = job_slot(lane)
+            role = record.get("role")
+            if role not in ROLES:
+                # Old jobs did not record the admission role. Never guess a provider.
+                os.replace(path, os.path.join(directory, "failed", name))
+                log(f"job missing admission role update_id={uid}; moved to failed/")
+                continue
+            slot = job_slot(role)
             if not slot.acquire(blocking=False):
                 continue
             JOB_ACTIVE.add(uid)
@@ -1015,7 +1022,10 @@ class Bot:
         with state() as s:
             code = next((c for c, p in s["pending"].items() if p["user_id"] == uid), None)
             if not code:
-                code = secrets.token_hex(3).upper()
+                while True:
+                    code = secrets.token_hex(8).upper()
+                    if code not in s["pending"]:
+                        break
                 s["pending"][code] = {"user_id": uid, "username": user.get("username"),
                                       "first_name": user.get("first_name"),
                                       "chat_id": msg["chat"]["id"], "created": time.time()}
@@ -1026,22 +1036,29 @@ class Bot:
                 return
             pending["last_reply"] = now
         log(f"pairing code issued user_id={uid}")
+        identity = f" (user_id={uid})" if msg["chat"].get("type") == "private" else ""
         send_text(msg["chat"]["id"], "This bot is private. To request access, ask the owner to "
-                  f"approve pairing code: {code}", msg.get("message_id"))
+                  f"approve pairing code: {code}{identity}", msg.get("message_id"))
+
+    def accepts_chat(self, msg):
+        kind = (msg.get("chat") or {}).get("type")
+        return kind == "private" or (kind in ("group", "supergroup") and self.addressed(msg))
 
     def handle(self, upd):
         msg = upd.get("message") or {}
+        if not self.accepts_chat(msg):
+            return
         text = msg.get("text") or ""
         verb = text.strip().split(maxsplit=1)[0].split("@")[0].lower() if text.strip() else ""
         user = msg.get("from") or {}
         with state(write=False) as s:
             role = role_of(s, user.get("id"))
         if MEMBER_THREADED and role is not None and verb not in ("/approve", "/promote", "/demote", "/whoami"):
-            queue_update(self, upd)
+            queue_update(self, upd, role)
         else:
-            self._handle(upd)
+            self._handle(upd, role)
 
-    def _handle(self, upd):
+    def _handle(self, upd, admitted_role):
         msg = upd.get("message")
         if not msg:
             return
@@ -1053,14 +1070,19 @@ class Bot:
             return
         uid, ctype = user["id"], chat.get("type")
         text = msg["text"] if "text" in msg else (msg.get("caption") or "")
-        is_dm = ctype == "private"
-        if not is_dm and not (ctype in ("group", "supergroup") and self.addressed(msg)):
-            log(f"update_id={upd['update_id']} user_id={uid} chat_type={ctype} not addressed; ignored")
+        if not self.accepts_chat(msg):
             return
         with state() as s:
-            if chat["id"] not in s["seen_chats"]:
-                s["seen_chats"].append(chat["id"])
             role = role_of(s, uid)
+            if role == admitted_role == "admin" and ctype in ("group", "supergroup"):
+                groups = s["admin_groups"].setdefault(str(uid), [])
+                if chat["id"] not in groups:
+                    groups.append(chat["id"])
+        if role != admitted_role:
+            log(f"authorization changed update_id={upd['update_id']}; discarded")
+            if admitted_role is not None:
+                role_change_notice(upd["update_id"], chat["id"], uid, msg.get("message_id"), role)
+            return
         allowed = role is not None
         kind = media["kind"] if media else "text"
         log(f"update_id={upd['update_id']} user_id={uid} chat_type={ctype} kind={kind} allowed={allowed} role={role}")
@@ -1126,13 +1148,7 @@ class Bot:
             current = role_of(s, uid)
         if current != "admin":
             typing_stop(name)
-            if current == "member":
-                if media and media["kind"] == "document":
-                    typing_stop(name)
-                    send_text(chat["id"], "I can only open videos from admins. Please describe it in a message or ask an admin.", msg.get("message_id"))
-                    log(f"update_id={upd['update_id']} role=member kind=document not supported; replied")
-                    return
-                self.handle_member(upd, msg, user, chat, text, media, kind, prepared=event)
+            role_change_notice(upd["update_id"], chat["id"], uid, mid, current)
             return
         log(f"update_id={upd['update_id']} role=admin path=webhook")
         if webhook_config() is None:
@@ -1141,7 +1157,7 @@ class Bot:
             return
         queue_admin_event(event)
 
-    def handle_member(self, upd, msg, user, chat, text, media, kind, prepared=None):
+    def handle_member(self, upd, msg, user, chat, text, media, kind):
         """Members never reach the webhook. The relay answers them itself (chat only)."""
         uidd, mid = upd["update_id"], msg.get("message_id")
         log(f"update_id={uidd} role=member path=member-llm kind={kind}")
@@ -1149,8 +1165,8 @@ class Bot:
         typing_start(name, chat["id"])
         image_path = None
         if media:
-            ev = prepared if prepared is not None else {"text": text}
-            if prepared is None and not self.prepare_media(upd, msg, media, ev):
+            ev = {"text": text}
+            if not self.prepare_media(upd, msg, media, ev):
                 typing_stop(name)
                 return
             if media["kind"] == "photo":
@@ -1168,8 +1184,9 @@ class Bot:
                 text = ev["text"].replace("; the audio file is at media_path", "")
         with state(write=False) as s:
             current = role_of(s, user["id"])
-        if current is None:
+        if current != "member":
             typing_stop(name)
+            role_change_notice(uidd, chat["id"], user["id"], mid, current)
             return
         run_member_job(uidd, chat["id"], mid, user.get("first_name"), text, image_path, name, user["id"])
 
@@ -1279,115 +1296,176 @@ def typing_loop():
 # ---------- outbox ----------
 OUTBOX_MAX_BYTES = 1024 * 1024
 
-def fail_outbox(path, name, reason):
-    typing_stop(name)
-    log(f"outbox rejected {name}: {reason}; moved to failed/")
+def outbox_work_dir():
+    return os.path.join(HOME, "outbox-work")
+
+def move_rejected(path, name, destination):
     try:
-        os.replace(path, os.path.join(FAILED, name))
-    except OSError:
-        _rm(path)
+        os.mkdir(destination, 0o700)
+    except FileExistsError:
+        pass
+    directory = os.open(destination, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    try:
+        os.replace(path, name, dst_dir_fd=directory)
+    finally:
+        os.close(directory)
+
+_next_failed_warning = 0
+
+def fail_outbox(path, name, reason):
+    global _next_failed_warning
+    typing_stop(name)
+    destinations = [FAILED]
+    # Keep terminal failures out of the send queue even if a producer has
+    # replaced failed/. Only relay-owned work can enter the private fallback.
+    if os.path.dirname(path) == outbox_work_dir():
+        destinations.append(os.path.join(outbox_work_dir(), "failed"))
+    for destination in destinations:
+        try:
+            move_rejected(path, name, destination)
+        except OSError:
+            continue
+        log(f"outbox rejected {name!a}: {reason}; moved to {os.path.relpath(destination, HOME)}/")
+        return
+    # Retain the entry. Bound the warning rate across all rejected names.
+    now = time.monotonic()
+    if now >= _next_failed_warning:
+        _next_failed_warning = now + 60
+        log(f"outbox rejected {name!a}: {reason}; could not move to failed/")
 
 def drain_outbox_once():
-    with private_open(os.path.join(OUTBOX, ".drain.lock"), "a") as lock:
+    directory = outbox_work_dir()
+    private_dir(directory)
+    with private_open(os.path.join(directory, ".drain.lock"), "a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        _drain_outbox_locked()
+        _drain_outbox_locked(directory)
 
-def _drain_outbox_locked():
-    for entry in sorted(os.listdir(OUTBOX)):
-        if not (entry.endswith(".json") or entry.endswith(".json.work")):
-            continue
-        name = entry[:-5] if entry.endswith(".work") else entry
-        path = os.path.join(OUTBOX, entry)
-        fd = None
+def read_reply(path, recovery):
+    # Private copies can grow slightly when the relay adds progress fields.
+    limit = OUTBOX_MAX_BYTES + (1024 if recovery else 0)
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
+        raise OutboxReject("non-regular, linked or oversized file")
+    if not recovery and time.time() - info.st_mtime < 0.5:
+        return None
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        opened = os.fstat(fd)
+        if not os.path.samestat(info, opened):
+            raise OutboxReject("file changed during claim")
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            raw = f.read(limit + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > limit or not os.path.samestat(info, os.lstat(path)):
+        raise OutboxReject("oversized or changed file")
+    r = json.loads(raw.decode("utf-8"))
+    if not isinstance(r, dict):
+        raise OutboxReject("expected JSON object")
+    if not recovery and {"sent_chars", "next_attempt", "media_sent"}.intersection(r):
+        raise OutboxReject("reserved progress fields")
+    # Validate every string before a send or progress write, including escaped surrogates.
+    json.dumps(r, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return r
+
+def validate_reply(r):
+    chat_id = r["chat_id"]
+    if isinstance(chat_id, str) and re.fullmatch(r"-?[0-9]+", chat_id):
+        chat_id = int(chat_id)
+    if type(chat_id) is not int or not outbox_chat_allowed(chat_id):
+        raise OutboxReject("unknown chat_id")
+    attached = r.get("media_path") is not None
+    uploaded = r.get("media_sent", False)
+    if type(uploaded) is not bool or ("media_sent" in r and not attached):
+        raise OutboxReject("invalid media_sent")
+    text = r.get("text")
+    if attached and text is None:
+        text = ""
+    if not isinstance(text, str) or len(text) > OUTBOX_MAX_BYTES or (not attached and not text.strip()):
+        raise OutboxReject("invalid or empty text")
+    if r.get("reply_to_message_id") is not None and type(r["reply_to_message_id"]) is not int:
+        raise OutboxReject("invalid reply_to_message_id")
+    follow = text if not attached or len(text) > MAX_CAPTION else ""
+    sent = r.get("sent_chars", 0)
+    if type(sent) is not int or not 0 <= sent <= len(follow) or (sent and attached and not uploaded):
+        raise OutboxReject("invalid sent_chars")
+    retry_at = r.get("next_attempt", 0)
+    if type(retry_at) not in (int, float) or not math.isfinite(retry_at):
+        raise OutboxReject("invalid next_attempt")
+    # Do not preserve arbitrary producer metadata in the private retry record.
+    for key in list(r):
+        if key not in ("chat_id", "text", "media_path", "media_type", "reply_to_message_id",
+                       "next_attempt", "sent_chars", "media_sent"):
+            del r[key]
+    return chat_id, text, follow, sent, uploaded, retry_at
+
+def _drain_outbox_locked(directory):
+    # Snapshot producer input onto a new, private inode before sending anything.
+    # An outbox writer can retain an open fd even after a rename into a private directory.
+    pending = {n for n in os.listdir(directory) if n.endswith(".json")}
+    fresh = {n for n in os.listdir(OUTBOX) if n.endswith((".json", ".json.work"))}
+    for name in sorted(pending | fresh):
+        work = os.path.join(directory, name)
+        source = os.path.join(OUTBOX, name)
+        recovery = name in pending
+        if recovery and name in fresh:
+            fail_outbox(source, name, "duplicate entry already claimed")
+        path = work if recovery else source
         try:
-            info = os.lstat(path)
-            if not stat.S_ISREG(info.st_mode):
-                raise ValueError("non-regular file")
-            if time.time() - info.st_mtime < 0.5:
+            if name.endswith(".work"):
+                raise OutboxReject("untrusted legacy work file")
+            r = read_reply(path, recovery)
+            if r is None:
                 continue
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_size > OUTBOX_MAX_BYTES:
-                raise ValueError("non-regular or oversized file")
-            work = os.path.join(OUTBOX, name + ".work")
-            if path != work and os.path.lexists(work):
-                raise ValueError("duplicate entry already claimed")
-            os.replace(path, work)
-            path = work
-            claimed = os.lstat(path)
-            if (claimed.st_dev, claimed.st_ino) != (info.st_dev, info.st_ino):
-                raise ValueError("file changed during claim")
-            with os.fdopen(fd, "rb") as f:
-                fd = None
-                raw = f.read(OUTBOX_MAX_BYTES + 1)
-            if len(raw) > OUTBOX_MAX_BYTES:
-                raise ValueError("oversized file")
-            r = json.loads(raw)
-            chat_id = int(r["chat_id"])
-            try:
-                media = outbox_media(r)
-            except OutboxReject as e:
-                fail_outbox(path, name, str(e))
+            chat_id, text, follow, sent, uploaded, retry_at = validate_reply(r)
+            if retry_at > time.time():
                 continue
-            if media and "text" not in r:
-                r["text"] = ""
-            text = "" if media and r.get("text") is None else str(r["text"])
-            if media:
-                if len(text) > OUTBOX_MAX_BYTES:
-                    raise ValueError("oversized text")
-            elif not text.strip() or len(text) > OUTBOX_MAX_BYTES:
-                raise ValueError("empty or oversized text")
+            media = None if uploaded else outbox_media(r)
         except FileNotFoundError:
             continue
-        except Exception as e:
+        except OutboxReject as e:
+            fail_outbox(path, name, str(e))
+            continue
+        except (ValueError, TypeError, KeyError, OverflowError, RecursionError, OSError) as e:
             fail_outbox(path, name, type(e).__name__)
             continue
-        finally:
-            if fd is not None:
-                os.close(fd)
-        if not outbox_chat_allowed(chat_id):
-            fail_outbox(path, name, "unknown chat_id")
-            continue
-        retry_at = r.get("next_attempt", 0)
-        if type(retry_at) not in (int, float) or (type(retry_at) is float and not math.isfinite(retry_at)):
-            fail_outbox(path, name, "invalid next_attempt")
-            continue
-        if retry_at > time.time():
-            continue
-        sent = r.get("sent_chars", 0)
-        # With media, text up to 1024 chars is the caption; longer text follows as a separate message.
-        follow = text if (not media or len(text) > MAX_CAPTION) else ""
-        if type(sent) is not int or not 0 <= sent <= len(follow):
-            fail_outbox(path, name, "invalid sent_chars")
-            continue
+        if not recovery:
+            atomic_json(work, r)
+            try:
+                os.unlink(source)
+            except OSError:
+                # Never send if the producer copy could be picked up a second time.
+                _rm(work)
+                log("could not remove outbox submission; skipped")
+                continue
+
         def progress(count):
             r["sent_chars"] = sent + count
-            atomic_json(path, r)
+            atomic_json(work, r)
+
         try:
-            if media and not r.get("media_sent"):
-                try:
-                    send_media(chat_id, media, "" if follow else text, r.get("reply_to_message_id"))
-                except OutboxReject as e:
-                    fail_outbox(path, name, str(e))
-                    continue
+            if media:
+                send_media(chat_id, media, "" if follow else text, r.get("reply_to_message_id"))
                 r["media_sent"] = True
-                atomic_json(path, r)
+                atomic_json(work, r)
             if follow.strip() and sent < len(follow):
-                first = not sent and not media
+                first = not sent and not media and not uploaded
                 send_text(chat_id, follow[sent:], r.get("reply_to_message_id") if first else None, progress)
             typing_stop(name)
-            os.remove(path)
-            log(f"sent reply {name} chat_id={chat_id}" + (f" media={media['type']} size={media['size']}" if media else ""))
+            os.remove(work)
+            log(f"sent reply {name!a} chat_id={chat_id}" + (f" media={media['type']} size={media['size']}" if media else ""))
+        except OutboxReject as e:
+            fail_outbox(work, name, str(e))
         except TgError as e:
             if e.status == 429 or e.status == 0 or e.status >= 500:
-                log(f"reply {name} deferred: {e}")
+                log(f"reply {name!a} deferred: {e}")
                 r["next_attempt"] = time.time() + (e.retry_after or 5)
-                atomic_json(path, r)
+                atomic_json(work, r)
                 return
-            fail_outbox(path, name, f"Telegram {e.status}")
+            fail_outbox(work, name, f"Telegram {e.status}")
 
 def incoming_loop():
     while True:
@@ -1417,12 +1495,19 @@ _last_cleanup = 0.0
 def main():
     os.umask(0o077)
     load_dotenv()
+    load_secrets()
+    try:
+        upload_timeout()
+    except OutboxReject as e:
+        sys.exit(str(e))
     configure_paths()
     tok = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
     if tok:
         os.environ["TELEGRAM_BOT_TOKEN"] = tok
     if not tok:
         sys.exit("TELEGRAM_BOT_TOKEN is not set")
+    if "--require-webhook" in sys.argv and not pairing_only() and not webhook_config():
+        sys.exit("GROKBOT_WEBHOOK_URL / GROKBOT_WEBHOOK_KEY not set. Use --pairing-only to disable forwarding.")
     secure_runtime()
     seed_allowlist()
     if "--check" in sys.argv:

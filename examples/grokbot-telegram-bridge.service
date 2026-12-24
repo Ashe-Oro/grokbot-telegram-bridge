@@ -1,7 +1,7 @@
 # OPTIONAL: example systemd unit for self-hosting the relay on some other Linux
 # machine, not on your Grok Bot's computer. The intended setup uses start.sh and
 # the keep-alive routine instead, and does not need this file.
-# Adjust User, paths, and EnvironmentFile, then:
+# Adjust User and paths, then:
 #   sudo cp examples/grokbot-telegram-bridge.service /etc/systemd/system/
 #   sudo systemctl daemon-reload && sudo systemctl enable --now grokbot-telegram-bridge
 #   journalctl -u grokbot-telegram-bridge -f
@@ -17,10 +17,9 @@ Wants=network-online.target
 Type=simple
 User=youruser
 WorkingDirectory=/opt/grokbot-telegram-bridge
-# KEY=VALUE file with TELEGRAM_BOT_TOKEN, GROKBOT_WEBHOOK_URL, GROKBOT_WEBHOOK_KEY, ...
-# Make it readable only by root/youruser (chmod 600).
-EnvironmentFile=/opt/grokbot-telegram-bridge/.env
-ExecStartPre=/usr/bin/python3 relay.py --check
+# relay.py reads the service user's private .env and optional secrets file.
+# Keep both owned by that user with mode 0600. Do not import them with systemd.
+ExecStartPre=/usr/bin/python3 relay.py --check --require-webhook
 ExecStart=/usr/bin/python3 -u relay.py
 Restart=on-failure
 RestartSec=10

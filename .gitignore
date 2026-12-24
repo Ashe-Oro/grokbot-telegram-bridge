@@ -16,6 +16,9 @@ incoming/
 jobs/
 transcriber.err
 outbox/
+outbox-work/
+uploads/
+.bridge-*.tmp
 media/
 data/
 

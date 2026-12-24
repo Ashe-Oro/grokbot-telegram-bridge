@@ -12,7 +12,7 @@ laptop or phone, and you don't host this on Vercel, Cloudflare, a VPS, or simila
 relay only makes outbound connections (it long-polls Telegram and POSTs to your bot's
 webhook), so there are no inbound ports, tunnels, or Tailscale.
 
-It is one Python file using only the standard library, plus an optional local speech-to-text
+The relay and configuration loader use the standard library, with an optional local speech-to-text
 helper for voice notes. There is no database.
 
 > **Status:** early and small. It works well for one household, but it has not been hardened
@@ -28,7 +28,7 @@ the same assistant in the place they already chat. We wanted the same thing for 
 Grok Bot routines can be started by a webhook. So a tiny bridge can:
 
 1. read new messages from Telegram,
-2. POST each message to a webhook routine on your Grok Bot, and
+2. POST eligible admin messages to a webhook routine on your Grok Bot, and
 3. send whatever the bot writes back into Telegram.
 
 That is all this project is. We wrote it from scratch, small enough to read in one sitting,
@@ -46,31 +46,30 @@ sequenceDiagram
     participant O as outbox/ (shared filesystem)
 
     R->>T: getUpdates (long poll, 25s)
-    U->>T: message, photo, or voice note
+    U->>T: admin text, photo, regular video or voice note
     T-->>R: update
     Note over R: allowlist and role check, group mention check,<br/>download media, transcribe voice<br/>(members are answered by the relay's no-tools chat call instead)
     R->>G: POST event JSON<br/>Authorization: Bearer <webhook key>
-    G-->>R: 200 (run started)
+    G-->>R: 200 (accepted)
     Note over G: the bot reads the event, opens media_path,<br/>and decides what to say
-    G->>O: write <update_id>.json.tmp, rename to <update_id>.json
-    R->>O: poll every second
-    R->>T: sendMessage
+    G->>O: create a unique temp file, rename to <update_id>.json
+    R->>O: claim into private outbox-work/
+    R->>T: sendMessage or sendPhoto, sendVideo, sendDocument, sendAudio
     T-->>U: reply
-    R->>O: delete the sent file
+    Note over R: remove private work record on success
 ```
 
 - **Inbound:** `relay.py` long-polls Telegram's `getUpdates`. Nothing connects in to your
   machine.
-- **Forwarding:** each message from an **admin** becomes one webhook POST, which starts one
-  run of your routine. Members' messages are never forwarded; see
-  [Roles](#roles-admins-and-members). A 200 only means the run started. The reply comes later.
+- **Forwarding:** eligible **admin** messages go to the webhook, with retries on failure. Members' messages are never forwarded; see
+  [Roles](#roles-admins-and-members). A 200 confirms an HTTP response, not the outcome of tool work. The reply comes later.
 - **Outbound:** the bot writes a small JSON file into `outbox/`. The relay sends it with
   `sendMessage`, or with `sendPhoto`, `sendVideo`, `sendDocument`, or `sendAudio` when the
-  reply attaches a local file, then deletes it. That is why the bridge and the bot must
+  reply attaches a staged file. Only the reply record is deleted. That is why the bridge and the bot must
   share a filesystem (see [Limitations](#limitations)).
 - **Typing:** as soon as a message is accepted, the relay starts Telegram's "typing..."
-  indicator and refreshes it every 4 seconds until the outbox reply is sent or moved to
-  `outbox/failed/`, forwarding fails, or `GROKBOT_TYPING_MAX` seconds have passed
+  indicator and refreshes it every 4 seconds until the outbox reply is sent or
+  rejected, forwarding fails, or `GROKBOT_TYPING_MAX` seconds have passed
   (default 180).
 
 ## Quickstart
@@ -121,7 +120,7 @@ chmod 600 .env
 # edit .env: TELEGRAM_BOT_TOKEN, GROKBOT_WEBHOOK_URL, GROKBOT_WEBHOOK_KEY
 ```
 
-All settings are environment variables. `.env` is a convenience; real environment variables
+All settings are environment variables. `.env` is a convenience; nonempty environment values
 win over it. See [.env.example](../.env.example) for the full list:
 
 | Variable | Required | Purpose |
@@ -142,30 +141,24 @@ win over it. See [.env.example](../.env.example) for the full list:
 | `GROKBOT_ASR_MODEL` | no | `base.en` (default) or e.g. `small` for multilingual |
 | `GROKBOT_ASR_TIMEOUT` | no | Seconds per transcription (default 90) |
 | `GROKBOT_TYPING_MAX` | no | Seconds to keep refreshing Telegram's "typing..." while a reply is pending (default 180) |
-| `GROKBOT_SECRETS_FILE` | no | Path to a 0600 `export NAME=value` file that `start.sh` sources so secrets survive a reboot (default `/workspace/.secrets/grokbot-telegram.env`) |
+| `GROKBOT_SECRETS_FILE` | no | Absolute path of an optional credentials file (default `/workspace/.secrets/grokbot-telegram.env`) |
+| `GROKBOT_OUTBOX_CHATS` | no | Additional numeric destinations, separated by commas or spaces |
+| `GROKBOT_UPLOAD_DIR` | no | Dedicated absolute upload directory, defaults to `uploads/` under the data directory |
+| `GROKBOT_UPLOAD_TIMEOUT` | no | Positive integer socket timeout in seconds per upload, default 300 |
 
-On the Grok Bot computer, values from a chat secret-request field live only in
-the process environment and are wiped when the machine reboots. After each
-secret is submitted, write `export NAME=<value>` lines into the secrets file
-(mode 0600, directory 0700) with `umask 077` and
-`printf 'export NAME=%q\n' "$NAME"` — never cat or echo the file, and do not
-source the existing file first (that would overwrite a newly submitted
-rotation). Write a temporary file in the same directory and `mv` it over the
-destination, dropping the old line for any name you are replacing. Also append
-`[ -f FILE ] && . FILE` to `~/.bashrc` so interactive sessions see the
-variables. That bashrc hook is not enough by itself: the hourly keep-alive
-routine runs non-interactively and does not read `~/.bashrc`, so `start.sh`
-loads the file directly, with already-set environment values winning over the
-file. Once the file is in place, the keep-alive can bring
-the bridge back after a reboot without asking for the keys again. A custom
-`GROKBOT_SECRETS_FILE` path must be set in `.env` or in the keep-alive
-command, not only in the process environment.
+Both `--check` and the relay read saved credentials after the environment and
+`.env`. Nonempty earlier values win. The loader rejects insecure files.
+Use regular files owned by the relay user, mode 0600 or 0400, without symlinks
+or hard links. An unsafe `.env` also blocks `stop.sh`. Never source these
+files. For syntax, safe rotation and reboot
+persistence see [the walkthrough](SETUP-GUIDE.md#persist-secrets-across-reboots).
+See [upgrade steps](../README.md#upgrading) before updating an existing installation.
 
-The file is same-UID trusted: any process running as the relay's Unix user can
-read it. See [SECURITY.md](../SECURITY.md) and
-[SETUP-GUIDE.md](SETUP-GUIDE.md#persist-secrets-across-reboots) for the exact
-commands. `.env` is still supported for self-hosting and for non-secret
-settings such as `GROKBOT_ADMINS`.
+Both startup and `--check` validate the upload timeout before contacting
+Telegram. Use only ASCII digits, for example `300`. The `.env` reader trims
+spaces around unquoted values even when the line starts with `export`.
+Spaces inside quotes in `.env` or in a value supplied through the process
+environment are invalid. Signs, underscores and suffixes are also invalid.
 
 ### 4. (Optional) Voice notes
 
@@ -196,13 +189,14 @@ marker for `ensure.sh` restarts. Run `stop.sh`, then `start.sh` without the flag
 
 Message the bot from Telegram. If you are not on the allowlist, it replies:
 
-> This bot is private. To request access, ask the owner to approve pairing code: 3FA9C1
+> This bot is private. To request access, ask the owner to approve pairing code: 0123456789ABCDEF (user_id=123456789)
 
-Approve on the machine:
+Approve on the machine. For admin pairing, first run `python3 approve.py --list`
+and verify the code and numeric user ID against the pairing DM. Choose one role.
 
 ```bash
-python3 approve.py 3FA9C1                 # approve as member (the default)
-python3 approve.py 3FA9C1 --admin         # approve as admin (or: --role admin|member)
+python3 approve.py 0123456789ABCDEF                 # approve as member (the default)
+python3 approve.py 0123456789ABCDEF --admin --user-id 123456789  # admin, verified ID required
 python3 approve.py --list                 # users with roles, and pending codes
 python3 approve.py --add <id> [--admin]   # add a numeric Telegram user id directly
 python3 approve.py --role <id> admin      # change a role (admin|member)
@@ -212,9 +206,9 @@ python3 approve.py --remove <id>
 Or, as an admin, approve from Telegram. Commands go to the bridge itself, not to the
 Grok Bot:
 
-- **In a DM** with the bot: `/approve 3FA9C1`
-- **In a group:** `/approve@YourBot 3FA9C1`, or reply to one of the bot's messages with
-  `/approve 3FA9C1`. A plain `/approve 3FA9C1` in a group (not addressed to the bot) is
+- **In a DM** with the bot: `/approve 0123456789ABCDEF`
+- **In a group:** `/approve@YourBot 0123456789ABCDEF`, or reply to one of the bot's messages with
+  `/approve 0123456789ABCDEF`. A plain `/approve 0123456789ABCDEF` in a group (not addressed to the bot) is
   ignored, because the bridge only answers group messages aimed at the bot.
 
 `/approve` always adds the person as a member. Then `/promote <user_id>` or
@@ -226,7 +220,7 @@ in a DM keeps the pairing code out of the group if you'd rather.
 
 The person who hosts the bot sets the first admin. Put your own Telegram user id in
 `GROKBOT_ADMINS` before starting, or start the bridge, message it, and approve your own
-code with `python3 approve.py <CODE> --admin`. The first person to message the bot is
+code with `python3 approve.py <CODE> --admin --user-id <id>`. The first person to message the bot is
 **not** made an admin automatically. Until an admin is set, nobody's messages reach the
 webhook.
 
@@ -236,17 +230,18 @@ webhook.
 |---|---|---|
 | Chat (text, photos, voice notes) and get a reply | yes, via the Grok Bot webhook routine (full agent) | yes, via a plain no-tools chat-completion call made by the relay |
 | Tools, connectors, the host computer, files, processes, routines, settings | whatever the bot has | **none** — members can't run tools, search files, start or stop processes, create routines, or change settings |
-| Photos | saved; path in the event | sent to the chat model (JPEG/PNG) |
+| Photos | local path in the event | eligible JPEG/PNG sent when vision is enabled |
+| Regular videos | saved as documents for the webhook | refused before download |
 | Voice notes | transcribed locally; transcript in the event | transcribed locally; transcript sent as text |
 | `/approve`, `/promote`, `/demote` | yes | "Only an admin can do that." |
 | `/whoami` | yes | yes |
 
-New people always join as members. The first admin is set by the person who hosts the bot
+New approvals default to member. The first admin is set by the person who hosts the bot
 (see above), not by the first person who messages it.
 
-Members never reach the webhook or any agent, so nothing they say can make the bot act. The
+The relay routes member chat to the no-tools model, never directly to the webhook. The
 member chat model gets a system prompt saying it can only chat, a rolling context of the
-last 10 turns in that chat (kept in memory only), and the new message prefixed with the
+last 10 messages in that chat (in-memory history shared across members), and the new message prefixed with the
 sender's first name. It is told to say kindly that it can't take actions and to suggest
 asking an admin. Member messages are sent to the chat model's provider. The relay keeps
 showing "typing..." while the member reply is generated, and a timeout or API error gets a
@@ -267,28 +262,43 @@ never reach the webhook), and for media `media_mime`,
 **Reply contract:**
 
 1. Write `{"chat_id": <from event>, "text": "<reply>", "reply_to_message_id": <message_id>}`
-   to `<reply_file>.tmp`. To attach a local photo, video, document, or audio file, add
-   `"media_path": "<absolute path>"` and optionally `"media_type"`. `text` may be omitted
-   when a file is attached.
-2. Rename it to `<reply_file>` (which is `outbox/<update_id>.json`).
+   to a new exclusive temporary file inside the outbox. To attach a file, set
+   `media_path` to its absolute path under the dedicated upload directory.
+   Optionally set `media_type` to `photo`, `video`, `audio` or `document`.
+   Use an integer for the optional reply reference and a nonblank string
+   for text-only replies. With media, absent or null text
+   means no caption. Never supply `sent_chars`, `media_sent` or `next_attempt`.
+2. Close and rename the file to `<reply_file>` (`outbox/<update_id>.json`).
 
-The relay only picks up files ending in `.json` that are at least half a second old, so a
-rename is atomic and a half-written reply is never sent. Text over 4096 characters is split
-into several messages. A malformed file, a missing or unsafe media file, or one Telegram
-rejects with a 4xx, moves to `outbox/failed/`. On a 429, 5xx, or network error the claimed
-work file stays and is retried from the last acknowledged chunk; `retry_after` delays the
-next attempt. If a media upload succeeded and a follow-up text fails temporarily, the retry
-sends only the remaining text. Outbox JSON and text are capped at 1 MiB; symlinks and
-non-regular files are rejected.
+The relay creates the default `uploads/` privately. Pre-create a custom
+`GROKBOT_UPLOAD_DIR` and secure its parents. The relay rejects upload trees
+containing the code directory, data directory, `.env` or the active secrets
+path. Keep only intended attachments there. Stage a copy if sending an
+incoming file. Keep it until delivery and remove it yourself.
+The relay rejects traversal, symlinks in any component,
+multiple hard links, empty or non-regular files and uploads over 50 MiB.
+Photos over 10 MiB go as documents. Text over 1024 characters follows media
+as separate messages, split at 4096 characters as for text-only replies.
+
+The relay waits for files at least half a second old, validates UTF-8 JSON
+(up to 1 MiB), snapshots accepted replies into private `outbox-work/` and
+removes the submission. Malformed replies, unsafe files and permanent Telegram
+errors go to `outbox/failed/`. If the directory disappears the relay recreates
+it. If a move fails, check `outbox-work/failed/` for rejected private work and
+repair the public directory. Unmoved entries remain in place.
+On 429, 5xx or network failure the relay retries after
+`retry_after` or five seconds. After saved upload progress, it can finish text
+without the attachment. A lost acknowledgment or a crash before saved progress
+can duplicate media or text. Review old `.json.work` files in `outbox/failed/`
+and resubmit only undelivered content. See [SECURITY.md](../SECURITY.md).
 
 ## Group behavior
 
-- In a group or supergroup, the relay forwards a message only if it **@mentions the bot**
-  (in text or a photo caption) or **replies to one of the bot's messages**, and only if the
-  sender is approved. Admin messages go to the webhook; member messages go to the no-tools
-  chat model. Everything else is ignored and never leaves the machine.
+- In a group or supergroup, the relay processes a message only if it **mentions the bot**
+  (including targeted commands or mentions in captions) or **replies to one of the bot's messages**. Admin messages go to the webhook; member messages go to the no-tools
+  chat model. Unaddressed group updates are dropped before queuing.
 - An unknown person who mentions the bot gets a pairing code in the group.
-- DMs from approved users are always answered (admins via the webhook, members via the chat model).
+- Supported DMs from approved users follow the same role rules (admins via the webhook, members via the chat model).
 - Admin commands in a group must be aimed at the bot: `/approve@YourBot CODE`, or a
   reply to one of the bot's messages with `/approve CODE`. A plain `/approve CODE` in a
   group is ignored. The same rules apply to `/promote`, `/demote`, and `/whoami`. In a
@@ -304,30 +314,30 @@ non-regular files are rejected.
   (`base.en`, CPU, int8) in a separate venv. The model loads on the first voice note and
   then stays warm in a helper process (`transcriber.py`). On a small CPU box, a short note
   takes about a second once warm. If transcription fails or times out, the message is still
-  forwarded with `transcript: null` and the audio path.
+  forwarded for admins with `transcript: null` and the audio path.
 - **The ffmpeg workaround:** with some PyAV / faster-whisper versions, passing a file path to
   `transcribe()` fails inside `av.open` with
   `TypeError: ... unexpected keyword argument 'metadata_errors'`. The helper avoids PyAV
   entirely: it decodes with `ffmpeg` to 16 kHz mono float32 and passes a numpy array.
-- **Size cap:** the Bot API won't let bots download files over 20 MB. Bigger files are
-  refused with a friendly reply and never downloaded.
+- **Size cap.** The relay rejects reported sizes over 20 MiB before download
+  and aborts streams that exceed the same byte count.
 - **Retention:** cleanup runs once a minute and after worker jobs. Media older than
   7 days is removed, then oldest media is removed until below the 512 MiB quota.
 - The bot shows "typing…" while it downloads and transcribes.
-- **Regular videos** (`message.video`) are downloaded the same way as photos and forwarded
-  to admins with `kind: "document"`, the caption as `text`, `media_path`, and `file_name`.
+- **Regular videos** (`message.video`) from admins are saved locally. The relay sends the
+  webhook an event with `kind: "document"`, the caption as `text`, `media_path`, and `file_name`.
   Members cannot send videos for the chat model to read; they are asked to describe the
-  video or ask an admin. The 20 MB download limit applies.
+  video or ask an admin. The 20 MiB download limit applies.
 - Stickers, non-image documents, edits, and other update types are ignored.
 
 ## Proactive messages from routines
 
-Any routine on the same bot can post into Telegram by writing a file to `outbox/` with the
+A trusted routine can post to authorized destinations by writing a file to `outbox/` with the
 same write-then-rename step, for example a Sunday meal-planning reminder to the family
 group. The name only needs to end in `.json`. See
 [examples/routine-prompt.md](../examples/routine-prompt.md#proactive-messages-from-other-routines).
 
-Taking commands already works: anything an admin says to the bot starts a run,
+An eligible admin message can start a run,
 so "remind us every Sunday to plan meals" is something the bot can set up as its own
 scheduled routine. Routines that need a login or an approval will still need you.
 
@@ -338,19 +348,17 @@ scheduled routine. Routines that need a login or an approval will still need you
   transcription starts on the first voice note. Inside the relay, a small loop refreshes
   Telegram's "typing..." every 4 seconds until the reply is sent or
   `GROKBOT_TYPING_MAX` seconds have passed (default 180).
-- Outbound HTTPS only (Telegram, the webhook, and the member chat API). No inbound ports,
-  no TLS certs, no tunnels, no Tailscale.
-- State is `state.json` (update offset, allowlist, roles, pending codes; no secrets), shared with
-  `approve.py` through a file lock.
-- Logs (`relay.log`) carry update ids, user ids, chat types, kinds, sizes, and errors. They
-  never carry tokens, keys, message text, captions, or transcripts.
-- `start.sh` launches the supervisor in the background (via `setsid`) and writes its pid
-  and Linux start time to `relay.pid` under `GROKBOT_DATA_DIR` (default: this folder). If
-  `GROKBOT_SECRETS_FILE` (default `/workspace/.secrets/grokbot-telegram.env`)
-  exists, `start.sh` sources it after tightening the data directory, keeping
-  any already-set non-empty environment values, and never
-  prints the values. `stop.sh` signals the
-  whole process group and then any leftover relay child of that supervisor.
+- Telegram requests use HTTPS. Configure trusted HTTPS URLs for the webhook and
+  member chat API. The relay does not enforce the scheme on those settings.
+- The relay shares `state.json` with `approve.py` through a lock. Protect the
+  user IDs, roles, group associations and pending pairing codes in this file.
+- `relay.log` includes IDs, routing, filenames, errors and timing information.
+  Treat it as private. See [SECURITY.md](../SECURITY.md) for redaction limits.
+- `start.sh` launches the supervisor with `setsid` and records its PID and Linux
+  start time. After verifying supervisor identity, `stop.sh` requests SIGTERM
+  for its process group if it is the leader, otherwise for the supervisor alone.
+  It waits up to about a second, then removes the PID file. It does not check
+  for surviving children or escalate. Verify shutdown before maintenance.
 - `ensure.sh` is an idempotent health check: if the supervisor is alive it exits 0 and
   prints `ok: running`; otherwise it runs `./start.sh`. It also warns if `ffmpeg` or the
   speech-to-text venv (`GROKBOT_ASR_PYTHON`, default `./.venv-asr/bin/python`) is missing,
@@ -388,17 +396,15 @@ python3 test_start_secrets.py
 Offline tests with a fake token: Telegram, file downloads, and the webhook are mocked. They
 need `ffmpeg` to generate fixtures. The voice tests also need the faster-whisper venv and
 are skipped without it. The role tests mock the chat-model HTTP call and check that member
-messages never reach the webhook. `test_start_secrets.py` checks that `start.sh` loads a
-temporary 0600 secrets file and warns (without echoing values) if it is group- or
-other-readable; it never reads a real secrets path. Every test also checks that no token
-or key reached the logs or any file on disk.
+messages never reach the webhook. Credential tests use temporary files,
+mocked Telegram checks and dummy credentials to verify safe loading, refusal
+and redaction. Run everything with `python3 -B -m unittest discover -v`.
 
 ## Limitations
 
-- **Latency.** Each message starts a full agent run. Expect a few seconds to a minute per
+- **Latency.** An eligible admin message starts an agent run. Expect a few seconds to a minute per
   reply.
-- **Usage.** One admin message is one routine run; one member message is one chat-model
-  API call billed to `GROKBOT_MEMBER_LLM_API_KEY`. A chatty group can use a lot of your plan;
+- **Usage.** Admin messages can start routine runs. Member chat calls are billed to `GROKBOT_MEMBER_LLM_API_KEY`. A chatty group can use a lot of your plan;
   keep an eye on usage.
 - **No edits or reactions.** The bot can send text and attach one local photo, video,
   document, or audio file. It can't edit messages or react. Edited messages and reactions
@@ -415,25 +421,30 @@ or key reached the logs or any file on disk.
 
 ## Delivery and resource limits
 
-Outbox destinations must already be seen chats or approved user ids. For a first
-proactive message to an unseen group, add its chat id to `GROKBOT_OUTBOX_CHATS`
-(comma/space separated); unknown destinations move to `outbox/failed/`.
+Both text and media can go to currently approved user IDs and groups where
+a current admin has addressed the bot since upgrade. Demotion or removal clears
+that admin's group associations. Explicit `GROKBOT_OUTBOX_CHATS` entries
+override these checks, even after user removal. Prior sightings have no effect.
+Uploads hold the serial drain lock during network I/O.
 
 Webhook POSTs include `Idempotency-Key: telegram:<update_id>` and `update_id` in
 the body. The receiver MUST durably reject duplicate keys before starting any
 tool work, including retries after a lost HTTP acknowledgment. This bridge alone
 cannot guarantee exactly-once receiver actions.
 
-Production updates are fsynced to `jobs/<update_id>.json` before the polling
+Approved background jobs are fsynced to `jobs/<update_id>.json` before the polling
 offset advances. Prepared admin events are fsynced to private
-`incoming/<update_id>.json` files before delivery. Failed delivery gets a visible Telegram reply
-and background retries (at most 10 batches of three attempts, or 24 hours). Final
-failures move to `incoming/failed/` with a final notice. The live queue is limited
-to 1000 events; a full incoming queue leaves work in jobs/ for retry. Pairing-only pauses queued
-delivery. Demoted users' queued events take the member chat path; removed users'
-events are discarded before retry.
+`incoming/<update_id>.json` files before delivery. On failure, the relay tries to send a
+Telegram notice and retries in the background. After ten failed batches (up to
+three attempts each) or a failed batch past 24 hours, the event moves to
+`incoming/failed/` and the relay attempts a final notice. The live queue is limited
+to 1000 events; a full incoming queue leaves work in jobs/ for retry. Pairing-only pauses webhook
+delivery. Jobs with a changed role and webhook events from former admins are
+discarded when detected. The relay tries to reply to each discarded DM
+if the sender is still approved. Check for prior delivery and use `/whoami` to check
+the current role before deciding whether to resend. Legacy jobs without an admission
+role go to `jobs/failed/`.
 
-Production polling durably admits work to `jobs/` before advancing its offset.
 `GROKBOT_ADMIN_WORKERS` and `GROKBOT_MEMBER_JOBS` default to 2 each; up to 1000
 pending jobs wait on disk. `GROKBOT_VISION_MAX_BYTES` defaults to 4 MiB, with a
 text-only fallback above that size. `GROKBOT_MEMBER_HISTORY_CHATS` defaults to 128

@@ -32,7 +32,7 @@ class TestPermissions(unittest.TestCase):
                 pass
             self.assert_mode(relay.STATE, 0o600)
             self.assert_mode(relay.LOCK, 0o600)
-            # A stale, manually relaxed temp file must also be tightened before writing.
+            # A pre-existing temp name must be left alone.
             with open(relay.STATE + ".tmp", "w"):
                 pass
             os.chmod(relay.STATE + ".tmp", 0o644)
@@ -44,7 +44,7 @@ class TestPermissions(unittest.TestCase):
                 with relay.state() as s:
                     s["offset"] = 1
             self.assert_mode(relay.STATE, 0o600)
-            self.assertFalse(os.path.exists(relay.STATE + ".tmp"))
+            self.assert_mode(relay.STATE + ".tmp", 0o644)
 
     def test_runtime_dirs_created_and_existing_tightened(self):
         with umask(0o022):
@@ -68,19 +68,18 @@ class TestPermissions(unittest.TestCase):
         self.assert_mode(relay.STATE, 0o600)
         self.assert_mode(relay.STATE + ".bak-preroles", 0o600)
 
-    def test_dotenv_warning(self):
+    def test_dotenv_permissions(self):
         path = os.path.join(self.tmp.name, ".env")
         with open(path, "w") as f:
-            f.write("KEY=value\n")
-        with patch.dict(os.environ):
-            for mode, warns in ((0o644, True), (0o600, False)):
-                os.chmod(path, mode)
-                out = io.StringIO()
-                with contextlib.redirect_stdout(out):
-                    relay.load_dotenv(path)
-                self.assertEqual(".env is group- or other-readable" in out.getvalue(), warns)
-                self.assertNotIn("KEY=value", out.getvalue())
-                self.assert_mode(path, mode)     # warning only
+            f.write("EXAMPLE_SETTING=value\n")
+        with patch.dict(os.environ, clear=True):
+            os.chmod(path, 0o644)
+            with self.assertRaisesRegex(SystemExit, "Unsafe .env"):
+                relay.load_dotenv(path)
+            self.assertNotIn("EXAMPLE_SETTING", os.environ)
+            os.chmod(path, 0o600)
+            relay.load_dotenv(path)
+            self.assertEqual(os.environ["EXAMPLE_SETTING"], "value")
 
     def test_download_permissions(self):
         with patch.dict(os.environ, TELEGRAM_BOT_TOKEN=""), \
@@ -136,7 +135,7 @@ class TestTokenCheck(unittest.TestCase):
              patch.object(sys, "argv", ["relay.py", "--check"]), \
              patch.object(relay, "tg", return_value={"id": 1, "username": "x", "first_name": "x",
                                                      "can_read_all_group_messages": True}), \
-             patch.object(relay, "load_dotenv"), \
+             patch.object(relay, "load_dotenv"), patch.object(relay, "load_secrets"), \
              patch.object(relay, "configure_paths"), \
              patch.object(relay, "secure_runtime"), \
              patch.object(relay, "seed_allowlist"), \

@@ -32,3 +32,15 @@ relay_start_lock() {
   chmod 600 "$DATA_DIR/relay.start.lock"
   flock -x 9
 }
+
+
+relay_load_settings() {
+  local settings line
+  [ -f .env ] || [ -L .env ] || return 0
+  settings="$(python3 bridge_config.py)" || return 1
+  while IFS= read -r line; do
+    case "$line" in
+      GROKBOT_DATA_DIR=*|GROKBOT_PAIRING_ONLY=*|GROKBOT_ASR_PYTHON=*) export "$line" ;;
+    esac
+  done <<< "$settings"
+}

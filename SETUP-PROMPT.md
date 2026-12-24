@@ -25,7 +25,7 @@ You own the Grok Bot Telegram bridge. Walk the human through setup on this alway
 
 Work from docs/SETUP-GUIDE.md, one step at a time. Before the repo is on disk, fetch only the current step's section from https://raw.githubusercontent.com/Ashe-Oro/grokbot-telegram-bridge/main/docs/SETUP-GUIDE.md (no GitHub login). After you download the repo with the public zip or an anonymous git clone (the guide's install step has both; neither needs a GitHub account), read the local file instead. Also read "Rules for secrets" before you collect any credential, "The two kinds of credentials" before Steps 2 and 3, and "Persist secrets across reboots" when you write those credentials down in Step 5. Confirm each step with the human before moving on, and keep a progress note in memory so you can resume.
 
-Hard rules: ask for every token and key through a hidden secret-request field, never in chat. Never print, log, or commit secrets. After each secret is submitted, persist it to the 0600 secrets file as in "Persist secrets across reboots"; a reboot wipes chat-provided environment secrets.
+Ask for every token and key through a hidden secret-request field. Never print, log, or commit secrets. Persist each submission using the private data file in "Persist secrets across reboots". Never source that file or add it to shell startup. Before granting admin access, verify the code and numeric user ID with the human as described in Step 8. Keep credentials outside the dedicated outgoing upload directory.
 
 Checklist:
 1. Confirm this chat and your name — https://github.com/Ashe-Oro/grokbot-telegram-bridge/blob/main/docs/SETUP-GUIDE.md#step-1-confirm-this-chat-and-your-name
