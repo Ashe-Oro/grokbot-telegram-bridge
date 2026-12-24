@@ -27,7 +27,7 @@ SENTINELS = (TOKEN, URL, KEY, LLM_KEY, FRESH_TOKEN, FRESH_KEY)
 
 def write_secrets(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Use bash printf %q so the test file matches what the guide writes.
+    # Cover existing installations made with the previous Bash printf %q recipe.
     subprocess.run(
         [
             "bash",
@@ -99,6 +99,20 @@ class TestStartSecrets(unittest.TestCase):
         for value in SENTINELS:
             self.assertNotIn(value, blob)
 
+    def test_setup_examples_match(self):
+        readme = (ROOT / "README.md").read_text()
+        prompt = (ROOT / "SETUP-PROMPT.md").read_text().split("\n---\n", 1)[1].strip()
+        self.assertIn(prompt, readme)
+        setup = (ROOT / "docs" / "SETUP.md").read_text()
+        diagram = setup.split("```mermaid", 1)[1].split("```", 1)[0]
+        for method in ("sendMessage", "sendPhoto", "sendDocument", "sendVideo", "sendAudio"):
+            self.assertIn(method, diagram)
+        for doc in (readme, setup):
+            self.assertIn("| Regular videos |", doc)
+            self.assertIn("GROKBOT_UPLOAD_DIR", doc)
+        self.assertNotIn("edits and media replies", (ROOT / "docs" / "HOW-WE-BUILT-IT.md").read_text())
+        self.assertIn("photo, video, or voice content", (ROOT / "examples" / "routine-prompt.md").read_text())
+
     def test_pairing_mode_wiring(self):
         self.assertIn("export GROKBOT_PAIRING_ONLY=1", START_SH.read_text())
         self.assertIn('rm -f "$DATA_DIR/pairing-only"', START_SH.read_text())
@@ -169,6 +183,23 @@ with patch.object(relay, "load_dotenv"), patch.object(relay, "tg", return_value=
         self.assertIn("token_match=yes", proc.stdout)
         self.assertIn("key_match=yes", proc.stdout)
 
+    def test_guide_persistence_round_trip(self):
+        guide = (ROOT / "docs" / "SETUP-GUIDE.md").read_text()
+        block = guide.split("## Persist secrets across reboots", 1)[1].split("```bash", 1)[1].split("```", 1)[0]
+        for settings in ({"TELEGRAM_BOT_TOKEN": TOKEN, "GROKBOT_WEBHOOK_KEY": KEY},
+                         {"TELEGRAM_BOT_TOKEN": FRESH_TOKEN, "GROKBOT_WEBHOOK_URL": URL,
+                          "GROKBOT_MEMBER_LLM_API_KEY": "dummy' key & more"}):
+            proc = subprocess.run(["bash", "-ec", block], cwd=self.tmp.name, capture_output=True,
+                                  text=True, env=dict(settings, PATH=os.environ["PATH"],
+                                                      GROKBOT_SECRETS_FILE=str(self.secrets)))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout + proc.stderr, "")
+        self.assertEqual(self.secrets.stat().st_mode & 0o777, 0o600)
+        with patch.dict(os.environ, GROKBOT_SECRETS_FILE=str(self.secrets), clear=True):
+            bridge_config.load_secrets()
+            self.assertEqual([os.environ[k] for k in bridge_config.CREDENTIALS],
+                             [FRESH_TOKEN, URL, KEY, "dummy' key & more"])
+
     def test_unsafe_modes_refused(self):
         write_secrets(self.secrets)
         for mode in (0o644, 0o620, 0o606, 0o777):
@@ -212,8 +243,13 @@ with patch.object(relay, "load_dotenv"), patch.object(relay, "tg", return_value=
 
     def test_start_rejects_unsafe_file_before_getme(self):
         root = self.secrets.parent
-        for name in ("start.sh", "pidutil.sh", "bridge_config.py", "relay.py"):
+        for name in ("start.sh", "pidutil.sh", "bridge_config.py"):
             shutil.copy(ROOT / name, root / name)
+        shutil.copy(ROOT / "relay.py", root / "relay_under_test.py")
+        (root / "relay.py").write_text(
+            'import relay_under_test as relay\nfrom unittest.mock import patch\n'
+            'with patch.object(relay, "tg", side_effect=AssertionError("unexpected API call")):\n'
+            '    relay.main()\n')
         write_secrets(self.secrets)
         self.secrets.chmod(0o640)
         proc = subprocess.run(["bash", "start.sh"], cwd=root, text=True, capture_output=True,
@@ -286,9 +322,13 @@ class TestSupervisorIdentity(unittest.TestCase):
             self.assertIn("already running", self.run_script("start.sh").stdout)
             self.write_pid(proc.pid, "1")
             self.assertNotIn("ok: running", self.run_script("ensure.sh").stdout)
-        finally:
-            os.killpg(proc.pid, signal.SIGTERM)
+            self.write_pid(proc.pid)
+            self.assertIn("stop requested", self.run_script("stop.sh").stdout)
             proc.wait(timeout=5)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=5)
 
     def test_supervisor_path_as_unrelated_argument_is_rejected(self):
         proc = subprocess.Popen(["bash", "-c", "sleep 30 & wait", "./supervise.sh"],
@@ -299,8 +339,9 @@ class TestSupervisorIdentity(unittest.TestCase):
             self.assertIn("not running", result.stdout)
             self.assertIsNone(proc.poll())
         finally:
-            os.killpg(proc.pid, signal.SIGTERM)
-            proc.wait(timeout=5)
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=5)
 
     def test_concurrent_starts_launch_one_supervisor(self):
         python = self.root / "bin" / "python3"

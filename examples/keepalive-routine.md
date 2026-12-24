@@ -10,12 +10,9 @@ with the example systemd unit.
 
 ## Setup
 
-1. Install the bridge and persist secrets to the 0600 secrets file (and hook
-   `~/.bashrc`) as described in
-   [docs/SETUP.md](../docs/SETUP.md) and
-   [docs/SETUP-GUIDE.md](../docs/SETUP-GUIDE.md#persist-secrets-across-reboots).
-   `ensure.sh` calls `start.sh`, which loads that file; the routine itself is
-   non-interactive and will not read `~/.bashrc`.
+1. Install the bridge and persist credentials in a private data file as described in
+   [the setup guide](../docs/SETUP-GUIDE.md#persist-secrets-across-reboots).
+   The relay reads it on startup. Never source it from a shell.
 2. On the Grok Bot that shares the machine with the bridge, create a scheduled
    routine:
    - **Name:** Telegram bridge keep-alive
@@ -36,7 +33,7 @@ Run this command and read only its stdout/stderr:
 
 Interpret the result:
 
-- If the output starts with "ok: running", the bridge is healthy. Do not
+- If the output starts with "ok: running", the supervisor is running. This does not check Telegram or the relay child. Do not
   message anyone. End the run quietly.
 - If the output includes "relay not running; starting" and then "started pid",
   the bridge was down and you restarted it. Send me a short message here (in

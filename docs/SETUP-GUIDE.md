@@ -86,85 +86,79 @@ only in the process environment. A reboot clears that environment, so the
 hourly keep-alive cannot restart the bridge unless the same secrets are also
 on disk.
 
-Do not rely on a shell startup file alone. `~/.bashrc` is only read by
-interactive shells. The keep-alive routine runs non-interactively and does
-not load it. `start.sh` sources the secrets file itself, which is what lets
-the keep-alive recover after a reboot without asking for the keys again.
-Appending a one-line source to `~/.bashrc` is still useful so interactive
-sessions have the same variables.
+Both `python3 relay.py --check` and the running relay read credentials as
+data. Nonempty process values take priority, followed by nonempty `.env`
+settings and then the secrets file. Use the default
+`/workspace/.secrets/grokbot-telegram.env` or set an absolute
+`GROKBOT_SECRETS_FILE` in the environment **and** persist that setting in
+`.env` for unattended starts. Remove any old `~/.bashrc` line that sources
+this file. Never run it as shell code.
 
-The default path is `/workspace/.secrets/grokbot-telegram.env`. If you use a
-custom path, set `GROKBOT_SECRETS_FILE` in a place that survives a reboot: the
-repository `.env` (it is not a secret) or the keep-alive routine's start
-command — not only in the process environment. After a reboot, `start.sh`
-falls back to the default path if that override is gone.
+Keep all parent directories trusted and the secrets directory private (0700).
+The loader rejects symlinks in any component, hard links, non-regular files,
+foreign owners and modes other than 0600 or 0400. These checks apply to
+`.env` too. Both files must be UTF-8, at most 65,536 characters each.
+All processes under the same Unix user can read them. See [SECURITY.md](../SECURITY.md).
 
-The directory should be mode 0700 and the file mode 0600. `start.sh` warns if
-the file is group- or other-readable or writable, or not owned by the current
-user; it does not change the mode, and it never prints the values. Already-set,
-non-empty environment variables win over the file, so a freshly submitted
-secret card is not overwritten by a stale saved copy.
+The secrets file accepts only the four names below, once per name, as
+`NAME=value` or `export NAME=value`, with blank lines and full-line comments.
+Use one printable word per value. Standard single quotes, double quotes and
+backslash escapes work. There is no expansion. Printable single-word Bash
+`printf %q` assignments from the old guide generally work. Replace shell
+commands, interpolations and ANSI-C quotes with literal values. If ownership
+or permissions were unsafe, investigate and rotate exposed credentials before
+rebuilding the file. A missing file is optional when other sources suffice.
 
-**Threat model.** Every process running as the same Unix user as the relay
-can read this file. That is the same same-UID trust already described in
-[SECURITY.md](../SECURITY.md). File modes only protect against other
-accounts on the machine.
-
-**How to write the file.** After the human submits each secret card — and
-again in Step 5 once you have the set — write the values that are already in
-the environment. Include `TELEGRAM_BOT_TOKEN`, `GROKBOT_WEBHOOK_URL`,
-`GROKBOT_WEBHOOK_KEY`, and `GROKBOT_MEMBER_LLM_API_KEY` if they provided one.
-
-Do **not** source the existing secrets file first. Sourcing it would overwrite
-a newly submitted rotation with the stale saved value. To keep keys you are
-not changing, copy their existing `export` lines through and drop only the
-line for a name you are rewriting from the environment. Write a temporary
-file in the same directory (`umask 077`) and `mv` it over the destination so
-the replacement is atomic. Never cat, echo, log, or open the file in a way
-that would print it.
+**Saving credentials.** Run this as the relay user after each submission
+and again in Step 5. Use a dedicated directory outside the repository and
+upload tree. Set the custom path in this shell first if applicable. Disable
+command tracing and never print the file. This example preserves existing
+assignments for credentials absent from the environment.
 
 ```bash
 umask 077
-SECRETS_FILE="${GROKBOT_SECRETS_FILE:-/workspace/.secrets/grokbot-telegram.env}"
-mkdir -p "$(dirname "$SECRETS_FILE")"
-chmod 700 "$(dirname "$SECRETS_FILE")"
-tmp="$SECRETS_FILE.tmp.$$"
-# Do not source the existing file. Keep lines for names that are unset in
-# the environment; replace any name that is currently set.
-{
-  if [ -f "$SECRETS_FILE" ]; then
-    while IFS= read -r line || [ -n "$line" ]; do
-      key="${line#export }"
-      key="${key%%=*}"
-      case "$key" in
-        TELEGRAM_BOT_TOKEN) [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && continue ;;
-        GROKBOT_WEBHOOK_URL) [ -n "${GROKBOT_WEBHOOK_URL:-}" ] && continue ;;
-        GROKBOT_WEBHOOK_KEY) [ -n "${GROKBOT_WEBHOOK_KEY:-}" ] && continue ;;
-        GROKBOT_MEMBER_LLM_API_KEY) [ -n "${GROKBOT_MEMBER_LLM_API_KEY:-}" ] && continue ;;
-      esac
-      printf '%s\n' "$line"
-    done < "$SECRETS_FILE"
-  fi
-  [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && printf 'export TELEGRAM_BOT_TOKEN=%q\n' "$TELEGRAM_BOT_TOKEN"
-  [ -n "${GROKBOT_WEBHOOK_URL:-}" ] && printf 'export GROKBOT_WEBHOOK_URL=%q\n' "$GROKBOT_WEBHOOK_URL"
-  [ -n "${GROKBOT_WEBHOOK_KEY:-}" ] && printf 'export GROKBOT_WEBHOOK_KEY=%q\n' "$GROKBOT_WEBHOOK_KEY"
-  [ -n "${GROKBOT_MEMBER_LLM_API_KEY:-}" ] && printf 'export GROKBOT_MEMBER_LLM_API_KEY=%q\n' "$GROKBOT_MEMBER_LLM_API_KEY"
-} > "$tmp"
-chmod 600 "$tmp"
-mv -f "$tmp" "$SECRETS_FILE"
+python3 - <<'PY'
+import os, shlex, stat, tempfile
+from pathlib import Path
+
+names = ("TELEGRAM_BOT_TOKEN", "GROKBOT_WEBHOOK_URL", "GROKBOT_WEBHOOK_KEY",
+         "GROKBOT_MEMBER_LLM_API_KEY")
+path = Path(os.environ.get("GROKBOT_SECRETS_FILE") or "/workspace/.secrets/grokbot-telegram.env")
+if not path.is_absolute() or path.resolve() != path:
+    raise SystemExit("Use an absolute path without links or traversal")
+path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+d = path.parent.stat()
+if d.st_uid != os.geteuid() or stat.S_IMODE(d.st_mode) != 0o700:
+    raise SystemExit("Use a private directory owned by the relay user")
+lines = {}
+if path.exists():
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) not in (0o400, 0o600)):
+        raise SystemExit("Check existing credentials file before proceeding")
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.removeprefix("export ").partition("=")
+        if key not in names or not sep or key in lines:
+            raise SystemExit("Review existing assignments privately")
+        lines[key] = line
+for key in names:
+    value = os.environ.get(key)
+    if value:
+        if not value.isprintable():
+            raise SystemExit("Use single-line printable credentials")
+        lines[key] = key + "=" + shlex.quote(value)
+if not lines:
+    raise SystemExit("No credentials available")
+with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as f:
+    f.write("\n".join(lines.values()) + "\n")
+    f.flush()
+    os.fsync(f.fileno())
+os.replace(f.name, path)
+PY
 ```
-
-Hook interactive shells once. This does not replace the `start.sh` load:
-
-```bash
-SECRETS_FILE="${GROKBOT_SECRETS_FILE:-/workspace/.secrets/grokbot-telegram.env}"
-# The line added to ~/.bashrc is only a path; it does not print values.
-touch "$HOME/.bashrc"
-grep -Fqs "$SECRETS_FILE" "$HOME/.bashrc" || \
-  printf '\n[ -f %q ] && . %q\n' "$SECRETS_FILE" "$SECRETS_FILE" >> "$HOME/.bashrc"
-```
-
-Do not `source ~/.bashrc` in a way that would dump variables into chat.
 
 ## Step 1: Confirm this chat and your name
 
@@ -326,7 +320,7 @@ cd grokbot-telegram-bridge
 Do not use SSH (`git@github.com:...`) and do not pass a GitHub token. If a
 clone asks for credentials, stop and use the zip instead.
 
-Then write the secrets file and hook `~/.bashrc` exactly as in
+Then write the secrets file as in
 [Persist secrets across reboots](#persist-secrets-across-reboots), using the
 values already in the environment. Never cat or otherwise print the secrets
 file.
@@ -334,10 +328,8 @@ file.
 You can still copy `.env.example` to `.env` (`chmod 600 .env`) for
 non-secret settings such as `GROKBOT_ADMINS`. Tokens and keys belong in the
 secrets file on this computer; a chat secret card alone will not survive a
-reboot. `.env` remains supported (`start.sh` still loads it, and existing
-environment variables win over `.env`), but after a reboot that has cleared
-the process environment the keep-alive depends on `start.sh` finding the
-secrets file (or a `.env` you already wrote).
+reboot. Nonempty environment settings take precedence over `.env`, which
+in turn takes precedence over saved credentials. Keep stale values out of both.
 
 Voice notes can wait until after a text DM works; they're optional and need
 `ffmpeg` plus the `.venv-asr` steps in [SETUP.md](SETUP.md).
@@ -349,7 +341,7 @@ From this point on, read the rest of this guide from the local file
 approve a command. You already have the secrets.
 
 **Done when.** The project directory is on this computer, the secrets file
-exists with mode 600 in a 0700 directory, `~/.bashrc` sources it, the known
+exists with mode 600 in a 0700 directory, the known
 secrets are written into the file, and you did not print the file.
 
 **If this step fails.** If `git clone` asks for a GitHub login or fails with
@@ -373,8 +365,7 @@ python3 relay.py --check
 `--check` should print the Telegram bot's id, username, and
 `can_read_all_group_messages`. If privacy was turned off correctly, that flag
 should be true. `./start.sh` runs the relay in the background on this
-computer. `./stop.sh` stops it. Logs go to `relay.log` and never include
-tokens, keys, or message text.
+computer. `./stop.sh` requests shutdown. Treat `relay.log` as private.
 
 **Ask the human.** Nothing unless `--check` fails or `can_read_all_group_messages`
 is false, in which case go back to Step 2 and fix privacy on the correct bot.
@@ -390,7 +381,7 @@ rerun `--check`. If
 `can_read_all_group_messages` is false, disable privacy on the bot whose
 token the relay is using, then continue; a group already joined will also need
 the remove-and-re-add in Step 9. If `start.sh` fails, read `relay.log`
-(statuses only) and fix the reported error before moving on.
+(private metadata and errors) and fix the reported error before moving on.
 
 ## Step 7: Create the hourly keep-alive routine
 
@@ -406,9 +397,8 @@ reboot. This computer's PID 1 is often not systemd, and it may have no cron.
 
 If a confirm card appears the first time the routine runs a shell command,
 ask the human to approve it. This is how the bridge comes back after a
-reboot: `ensure.sh` calls `start.sh`, which loads the secrets file even
-though the routine's non-interactive environment does not. That only works
-if you wrote the file in Step 5.
+reboot. When the supervisor is down, `ensure.sh` calls `start.sh`. The Python
+relay reads the persisted credentials even in a non-interactive environment.
 
 **Ask the human.** To approve the confirm card if one appears the first time
 the routine runs a shell command.
@@ -433,11 +423,11 @@ test DM gets a reply. The first person who messages the Telegram bot is
 
 1. Ask the human to open a Telegram DM with the new bot and send it any
    message (for example "hello").
-2. The bot should reply with a pairing code, something like
-   "approve pairing code: 3FA9C1". Have them tell you that code (codes are
-   short-lived and are fine in this chat; tokens and keys are not).
-3. On this computer, from the repo directory, run
-   `python3 approve.py <CODE> --admin`. That approves them as admin.
+2. Have them confirm the pairing code and numeric `user_id` shown in their
+   private pairing reply through this trusted setup chat. Codes expire in 24 hours.
+3. Run `python3 approve.py --list` privately. Match the code **and** numeric ID.
+   Treat names as untrusted. If both match, run
+   `python3 approve.py <CODE> --admin --user-id <id>` with those values.
 4. Ask them to send a second DM, a real question, as a test. You should see
    the relay accept it and their Telegram bot should reply. **This can take up
    to a minute.** A "typing..." indicator in Telegram means the bridge is
@@ -445,17 +435,17 @@ test DM gets a reply. The first person who messages the Telegram bot is
 5. If they also send `/whoami` to the Telegram bot, it should show
    `role=admin`.
 
-**Ask the human.** To DM the Telegram bot, send you the pairing code, then
+**Ask the human.** To DM the Telegram bot, confirm their code and ID, then
 send a real test question (and optionally `/whoami`) and tell you whether they
 got a reply.
 
-**Done when.** You have approved them with `approve.py --admin`, a test DM
+**Done when.** You have approved them with `approve.py <CODE> --admin --user-id <id>`, a test DM
 has received a reply, and `/whoami` shows `role=admin` if they ran it.
 
 **If this step fails.** See [Troubleshooting](#troubleshooting) for "No reply
 in a DM after pairing", `webhook HTTP 401`, and "The first person can't
 `/approve` in Telegram yet". Until you approve them from this computer with
-`approve.py --admin`, there is no admin, and `/approve` in Telegram is
+`approve.py <CODE> --admin --user-id <id>`, there is no admin, and `/approve` in Telegram is
 admin-only. Don't try to fix that by approving from Telegram.
 
 ## Step 9: Add the bot to a group
@@ -525,7 +515,7 @@ secret-request field, update the secrets file without printing it (see
 restart the relay. A 401 is what we hit the first time the key didn't match.
 
 **The first person can't `/approve` in Telegram yet.** That's expected. Until
-you approve them from this computer with `approve.py --admin`, there is no
+you approve them from this computer with `approve.py <CODE> --admin --user-id <id>`, there is no
 admin, and `/approve` in Telegram is admin-only. Do the host-side approval in
 [Step 8](#step-8-approve-the-first-admin-from-the-host).
 
