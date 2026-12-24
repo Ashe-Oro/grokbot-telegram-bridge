@@ -137,7 +137,7 @@ def log(msg):
 ROLES = ("admin", "member")
 
 def _blank():
-    return {"offset": 0, "allowlist": [], "roles": {}, "pending": {}, "seen_chats": []}
+    return {"offset": 0, "allowlist": [], "roles": {}, "pending": {}, "admin_groups": {}}
 
 def _migrate_roles(s):
     """Pre-roles state had only an allowlist (everyone fully trusted). Make the first
@@ -225,7 +225,7 @@ def seed_allowlist(raw=None, admins_raw=None):
             "Set GROKBOT_ADMINS or run: python3 approve.py --role <user_id> admin")
     return added
 
-def approve_code(code, role="member", actor=None):
+def approve_code(code, role="member", actor=None, expected_uid=None):
     """Approve a pending code's user with a role (default member; an existing role is only
     changed if role is given explicitly as admin). Returns the pending dict or None."""
     assert role in ROLES
@@ -233,8 +233,11 @@ def approve_code(code, role="member", actor=None):
     with state() as s:
         if actor is not None and role_of(s, actor) != "admin":
             raise PermissionError(ADMIN_ONLY_REPLY)
-        p = s["pending"].pop(code, None)
+        p = s["pending"].get(code)
+        if p and expected_uid is not None and p["user_id"] != expected_uid:
+            return None
         if p:
+            del s["pending"][code]
             cur = role_of(s, p["user_id"])
             s["roles"][str(p["user_id"])] = "admin" if "admin" in (cur, role) else "member"
             p["role"] = s["roles"][str(p["user_id"])]
@@ -253,6 +256,7 @@ def set_role(uid, role, actor=None):
             return True, f"User {uid} is already {role}."
         if cur == "admin" and sum(1 for r in s["roles"].values() if r == "admin") <= 1:
             return False, "Can't demote the last admin."
+        s["admin_groups"].pop(str(uid), None)
         s["roles"][str(uid)] = role
         return True, f"User {uid} is now {role}."
 
@@ -260,6 +264,7 @@ def remove_user(uid):
     with state() as s:
         if role_of(s, uid) == "admin" and sum(1 for r in s["roles"].values() if r == "admin") <= 1:
             return False
+        s["admin_groups"].pop(str(uid), None)
         s["roles"].pop(str(uid), None)
         s["allowlist"] = [u for u in s["allowlist"] if u != uid]
         return True
@@ -309,7 +314,6 @@ def send_text(chat_id, text, reply_to=None, progress=None):
         tg("sendMessage", p, timeout=20)
         if progress:
             progress(min(i + MAX_TEXT, len(text)))
-        remember_chat(chat_id)
 
 SEND_MEDIA = {"photo": ("sendPhoto", "photo"), "video": ("sendVideo", "video"),
               "document": ("sendDocument", "document"), "audio": ("sendAudio", "audio")}
@@ -429,18 +433,17 @@ def send_media(chat_id, media, caption, reply_to=None):
     if media["type"] == "video":
         p["supports_streaming"] = "true"
     result = tg_upload(method, p, field, media["name"], data)
-    remember_chat(chat_id)
     return result.get("message_id") if isinstance(result, dict) else None
-
-def remember_chat(chat_id):
-    with state() as s:
-        if int(chat_id) not in s["seen_chats"]:
-            s["seen_chats"].append(int(chat_id))
 
 def outbox_chat_allowed(chat_id):
     extra = parse_allowlist(os.environ.get("GROKBOT_OUTBOX_CHATS"), "GROKBOT_OUTBOX_CHATS")
+    if chat_id in extra:
+        return True
     with state(write=False) as s:
-        return chat_id in s["seen_chats"] or role_of(s, chat_id) is not None or chat_id in extra
+        if chat_id > 0:
+            return role_of(s, chat_id) is not None
+        return any(chat_id in groups and role_of(s, uid) == "admin"
+                   for uid, groups in s["admin_groups"].items())
 
 def chat_action(chat_id, action="typing"):
     try:
@@ -458,7 +461,7 @@ AUD_EXT = {"audio/ogg": ".ogg", "audio/mpeg": ".mp3", "audio/mp4": ".m4a", "audi
 
 def _ext(name, mime, table, default):
     e = os.path.splitext(name or "")[1].lower()
-    if re.fullmatch(r"\.[a-z0-9]{1,5}", e or ""):
+    if e in table.values():
         return e
     return table.get((mime or "").lower(), default)
 
@@ -680,17 +683,6 @@ def deliver_incoming(path, record):
         return False
     with state(write=False) as s:
         role = role_of(s, event["user_id"])
-    if role == "member":
-        slot = job_slot("member")
-        if not slot.acquire(blocking=False):
-            return False
-        try:
-            member_event_reply(event)
-            os.unlink(path)
-            typing_stop(f"{event['update_id']}.json")
-            return True
-        finally:
-            slot.release()
     if role != "admin":
         log(f"incoming authorization revoked update_id={event['update_id']}; removed")
         _rm(path)
@@ -845,12 +837,12 @@ def _member_job(upd_id, chat_id, mid, first_name, text, image_path, name, uid=No
     try:
         if uid is not None:
             with state(write=False) as s:
-                if role_of(s, uid) is None:
+                if role_of(s, uid) != "member":
                     return
         reply, status = member_reply_text(chat_id, first_name, text, image_path)
         if uid is not None:
             with state(write=False) as s:
-                if role_of(s, uid) is None:
+                if role_of(s, uid) != "member":
                     return
         try:
             send_text(chat_id, reply, mid)
@@ -861,18 +853,6 @@ def _member_job(upd_id, chat_id, mid, first_name, text, image_path, name, uid=No
         log(f"member reply error update_id={upd_id}: {type(e).__name__}")
     finally:
         typing_stop(name)
-
-def member_event_reply(event):
-    text = event["text"].replace("; the audio file is at media_path", "")
-    path = event.get("media_path") if event.get("kind") == "photo" else None
-    if path and not (os.path.isfile(path) and os.path.getsize(path) <= vision_limit() and
-                     member_llm_config()["vision"] and VISION_MIME.get(os.path.splitext(path)[1].lower())):
-        text = "[sent a photo I can't view] " + text
-        path = None
-    name = f"member-{event['update_id']}"
-    typing_start(name, event["chat_id"])
-    _member_job(event["update_id"], event["chat_id"], event.get("message_id"),
-                event.get("first_name"), text, path, name, event["user_id"])
 
 def run_member_job(*args):
     _member_job(*args)          # handle() already owns a bounded worker slot
@@ -896,7 +876,7 @@ def jobs_dir():
     private_dir(os.path.join(directory, "failed"))
     return directory
 
-def queue_update(bot, upd):
+def queue_update(bot, upd, role):
     with JOB_LOCK:
         directory = jobs_dir()
         uid = upd["update_id"]
@@ -909,13 +889,13 @@ def queue_update(bot, upd):
             raise RuntimeError("work queue full")
         if len(json.dumps(upd).encode()) > OUTBOX_MAX_BYTES:
             raise ValueError("oversized update")
-        atomic_json(path, {"update": upd, "attempts": 0, "next_attempt": 0})
+        atomic_json(path, {"update": upd, "role": role, "attempts": 0, "next_attempt": 0})
     dispatch_jobs(bot)
 
 def _update_job(bot, path, record, slot):
     uid = record["update"]["update_id"]
     try:
-        bot._handle(record["update"])
+        bot._handle(record["update"], record["role"])
         with state() as s:
             s["completed_updates"] = (s.get("completed_updates", []) + [uid])[-2048:]
         os.unlink(path)
@@ -953,11 +933,13 @@ def dispatch_jobs(bot):
                 record = json.load(f)
             if record["next_attempt"] > time.time():
                 continue
-            user = (record["update"].get("message") or {}).get("from") or {}
-            with state(write=False) as s:
-                role = role_of(s, user.get("id"))
-            lane = "member" if role == "member" else "admin"
-            slot = job_slot(lane)
+            role = record.get("role")
+            if role not in ROLES:
+                # Old jobs did not record the admission role. Never guess a provider.
+                os.replace(path, os.path.join(directory, "failed", name))
+                log(f"job missing admission role update_id={uid}; moved to failed/")
+                continue
+            slot = job_slot(role)
             if not slot.acquire(blocking=False):
                 continue
             JOB_ACTIVE.add(uid)
@@ -1015,7 +997,10 @@ class Bot:
         with state() as s:
             code = next((c for c, p in s["pending"].items() if p["user_id"] == uid), None)
             if not code:
-                code = secrets.token_hex(3).upper()
+                while True:
+                    code = secrets.token_hex(8).upper()
+                    if code not in s["pending"]:
+                        break
                 s["pending"][code] = {"user_id": uid, "username": user.get("username"),
                                       "first_name": user.get("first_name"),
                                       "chat_id": msg["chat"]["id"], "created": time.time()}
@@ -1029,19 +1014,25 @@ class Bot:
         send_text(msg["chat"]["id"], "This bot is private. To request access, ask the owner to "
                   f"approve pairing code: {code}", msg.get("message_id"))
 
+    def accepts_chat(self, msg):
+        kind = (msg.get("chat") or {}).get("type")
+        return kind == "private" or (kind in ("group", "supergroup") and self.addressed(msg))
+
     def handle(self, upd):
         msg = upd.get("message") or {}
+        if not self.accepts_chat(msg):
+            return
         text = msg.get("text") or ""
         verb = text.strip().split(maxsplit=1)[0].split("@")[0].lower() if text.strip() else ""
         user = msg.get("from") or {}
         with state(write=False) as s:
             role = role_of(s, user.get("id"))
         if MEMBER_THREADED and role is not None and verb not in ("/approve", "/promote", "/demote", "/whoami"):
-            queue_update(self, upd)
+            queue_update(self, upd, role)
         else:
-            self._handle(upd)
+            self._handle(upd, role)
 
-    def _handle(self, upd):
+    def _handle(self, upd, admitted_role):
         msg = upd.get("message")
         if not msg:
             return
@@ -1053,14 +1044,17 @@ class Bot:
             return
         uid, ctype = user["id"], chat.get("type")
         text = msg["text"] if "text" in msg else (msg.get("caption") or "")
-        is_dm = ctype == "private"
-        if not is_dm and not (ctype in ("group", "supergroup") and self.addressed(msg)):
-            log(f"update_id={upd['update_id']} user_id={uid} chat_type={ctype} not addressed; ignored")
+        if not self.accepts_chat(msg):
             return
         with state() as s:
-            if chat["id"] not in s["seen_chats"]:
-                s["seen_chats"].append(chat["id"])
             role = role_of(s, uid)
+            if role != admitted_role:
+                log(f"authorization changed update_id={upd['update_id']}; discarded")
+                return
+            if role == "admin" and ctype in ("group", "supergroup"):
+                groups = s["admin_groups"].setdefault(str(uid), [])
+                if chat["id"] not in groups:
+                    groups.append(chat["id"])
         allowed = role is not None
         kind = media["kind"] if media else "text"
         log(f"update_id={upd['update_id']} user_id={uid} chat_type={ctype} kind={kind} allowed={allowed} role={role}")
@@ -1126,13 +1120,6 @@ class Bot:
             current = role_of(s, uid)
         if current != "admin":
             typing_stop(name)
-            if current == "member":
-                if media and media["kind"] == "document":
-                    typing_stop(name)
-                    send_text(chat["id"], "I can only open videos from admins. Please describe it in a message or ask an admin.", msg.get("message_id"))
-                    log(f"update_id={upd['update_id']} role=member kind=document not supported; replied")
-                    return
-                self.handle_member(upd, msg, user, chat, text, media, kind, prepared=event)
             return
         log(f"update_id={upd['update_id']} role=admin path=webhook")
         if webhook_config() is None:
@@ -1141,7 +1128,7 @@ class Bot:
             return
         queue_admin_event(event)
 
-    def handle_member(self, upd, msg, user, chat, text, media, kind, prepared=None):
+    def handle_member(self, upd, msg, user, chat, text, media, kind):
         """Members never reach the webhook. The relay answers them itself (chat only)."""
         uidd, mid = upd["update_id"], msg.get("message_id")
         log(f"update_id={uidd} role=member path=member-llm kind={kind}")
@@ -1149,8 +1136,8 @@ class Bot:
         typing_start(name, chat["id"])
         image_path = None
         if media:
-            ev = prepared if prepared is not None else {"text": text}
-            if prepared is None and not self.prepare_media(upd, msg, media, ev):
+            ev = {"text": text}
+            if not self.prepare_media(upd, msg, media, ev):
                 typing_stop(name)
                 return
             if media["kind"] == "photo":
@@ -1168,7 +1155,7 @@ class Bot:
                 text = ev["text"].replace("; the audio file is at media_path", "")
         with state(write=False) as s:
             current = role_of(s, user["id"])
-        if current is None:
+        if current != "member":
             typing_stop(name)
             return
         run_member_job(uidd, chat["id"], mid, user.get("first_name"), text, image_path, name, user["id"])

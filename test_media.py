@@ -149,6 +149,24 @@ class TestText(Base):
         self.assertFalse(self.forwarded)
         self.assertIn("pairing code", self.sends()[0]["text"])
 
+    def test_pairing_collision(self):
+        with patch.object(relay.secrets, "token_hex", side_effect=["a"*16, "a"*16, "b"*16]) as rand:
+            self.upd(1, {"text": "hi"}, user=STRANGER)
+            self.upd(2, {"text": "hi"}, user=MEMBER)
+        rand.assert_called_with(8)
+        self.assertEqual(relay.approve_code("A"*16)["user_id"], STRANGER)
+        self.assertEqual(relay.approve_code("B"*16)["user_id"], MEMBER)
+
+    def test_unaddressed_before_queue(self):
+        relay.MEMBER_THREADED = True
+        relay.seed_allowlist(str(MEMBER), "")
+        before = self.out.getvalue()
+        with patch.object(relay, "dispatch_jobs"):
+            for uid in (OWNER, MEMBER):
+                self.upd(uid, {"text": "private"}, user=uid, chat={"id": -5, "type": "group"})
+        self.assertEqual(self.out.getvalue(), before)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "jobs")))
+
     def test_whoami(self):
         self.upd(5, {"text": "/whoami"})
         self.assertFalse(self.forwarded); self.assertIn("user_id=111", self.sends()[0]["text"])
@@ -164,7 +182,7 @@ class TestRoles(Base):
         with relay.state(write=False) as s:
             self.assertEqual(s["roles"], {str(OWNER): "admin", "444": "member", "555": "admin"})
 
-    def test_demotion_during_media_routes_to_member(self):
+    def test_demotion_during_media_discards(self):
         def prepare(upd, msg, media, event):
             with relay.state() as s:
                 s["roles"][str(OWNER)] = "member"
@@ -173,7 +191,7 @@ class TestRoles(Base):
         with patch.object(self.bot, "prepare_media", side_effect=prepare):
             self.upd(390, {"photo": [{"file_id": "p"}]})
         self.assertFalse(self.forwarded)
-        self.assertEqual(len(self.llm), 1)
+        self.assertFalse(self.llm)
         self.assertFalse(relay.TYPING)
 
     def test_removal_during_media_drops_message(self):
@@ -413,7 +431,9 @@ class TestRoles(Base):
             s["pending"]["AAA111"] = {"user_id": 601, "created": time.time()}
             s["pending"]["BBB222"] = {"user_id": 602, "created": time.time()}
         self.assertEqual(approve.main(["AAA111"]), 0)
-        self.assertEqual(approve.main(["BBB222", "--admin"]), 0)
+        self.assertEqual(approve.main(["BBB222", "--admin"]), 1)
+        self.assertEqual(approve.main(["BBB222", "--admin", "--user-id", "601"]), 1)
+        self.assertEqual(approve.main(["BBB222", "--admin", "--user-id", "602"]), 0)
         self.assertEqual(approve.main(["--role", "602", "member"]), 0)
         self.assertEqual(approve.main(["--add", "603", "--role", "admin"]), 0)
         self.assertEqual(approve.main(["--remove", "603"]), 0)
@@ -758,7 +778,7 @@ class TestIncoming(Base):
         self.assertTrue(os.path.exists(os.path.join(relay.HOME, "incoming", "806.json")))
         self.assertIn("saved and I'll retry", self.sends()[-1]["text"])
 
-    def test_demoted_queued_event_uses_member_path(self):
+    def test_demoted_queued_event_discarded(self):
         with patch.object(relay, "forward", return_value=False):
             self.upd(805, {"text": "hello"})
         with relay.state() as s:
@@ -766,8 +786,37 @@ class TestIncoming(Base):
         with patch.object(relay.time, "time", return_value=time.time() + 20):
             relay.drain_incoming_once()
         self.assertFalse(self.forwarded)
-        self.assertEqual(len(self.llm), 1)
+        self.assertFalse(self.llm)
         self.assertFalse(os.path.exists(os.path.join(relay.HOME, "incoming", "805.json")))
+
+    def test_demoted_video_retry_discards_caption(self):
+        self.files = {"v": b"video"}
+        with patch.object(relay, "forward", return_value=False):
+            self.upd(810, {"video": {"file_id": "v"}, "caption": "private"})
+        with relay.state() as s:
+            s["roles"][str(OWNER)] = "member"
+        with patch.object(relay.time, "time", return_value=time.time() + 20):
+            relay.drain_incoming_once()
+        self.assertFalse(self.llm or self.forwarded)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "incoming", "810.json")))
+
+    def test_job_role_change_and_legacy_job(self):
+        relay.MEMBER_THREADED = True
+        relay.seed_allowlist(str(MEMBER), "")
+        with patch.object(relay, "dispatch_jobs"):
+            self.upd(811, {"text": "private"})
+            self.upd(812, {"text": "private"}, user=MEMBER)
+        relay.set_role(MEMBER, "admin")
+        relay.set_role(OWNER, "member")
+        directory = relay.jobs_dir()
+        relay.atomic_json(os.path.join(directory, "813.json"), {"update": {}, "next_attempt": 0})
+        with patch.object(relay.threading, "Thread") as thread:
+            thread.side_effect = lambda target, args, **kw: type("Inline", (), {
+                "start": lambda self: target(*args)})()
+            relay.dispatch_jobs(self.bot)
+        self.assertFalse(self.llm or self.forwarded)
+        self.assertTrue(os.path.exists(os.path.join(directory, "failed", "813.json")))
+        self.assertEqual(os.listdir(directory), ["failed"])
 
     def test_queued_failure_can_advance_offset(self):
         update = {"update_id": 804, "message": {"message_id": 7, "from": {"id": OWNER},
@@ -843,14 +892,28 @@ class TestOutboxSafety(Base):
         relay.drain_outbox_once()
         self.assertFalse(self.sends())
         self.assertTrue(os.path.exists(os.path.join(relay.FAILED, "000.json")))
-        relay.remember_chat(-124)
+        self.upd(140, {"text": MENTION, "entities": [
+            {"type": "mention", "offset": 0, "length": len(MENTION)}]},
+            chat={"id": -124, "type": "group"})
         for i, chat in enumerate((-124, OWNER, -125)):
             self.entry({"chat_id": chat, "text": "allowed"}, f"{i + 1}.json")
         with patch.dict(os.environ, GROKBOT_OUTBOX_CHATS="-125, -126"):
             relay.drain_outbox_once()
         self.assertEqual([p["chat_id"] for p in self.sends()], [-124, OWNER, -125])
-        with relay.state(write=False) as s:
-            self.assertIn(-125, s["seen_chats"])
+        self.assertFalse(relay.outbox_chat_allowed(-125))
+        relay.seed_allowlist("", "555")
+        self.assertTrue(relay.set_role(OWNER, "member")[0])
+        self.assertFalse(relay.outbox_chat_allowed(-124))
+
+    def test_pairing_removal_and_legacy_seen_do_not_authorize(self):
+        self.upd(70, {"text": "hi"}, user=STRANGER)
+        relay.seed_allowlist(str(MEMBER), "")
+        self.assertTrue(relay.remove_user(MEMBER))
+        with relay.state() as s:
+            s["seen_chats"] = [STRANGER, MEMBER, -111]
+        for chat in (STRANGER, MEMBER, -111):
+            self.assertFalse(relay.outbox_chat_allowed(chat))
+
 
     def test_invalid_retry_metadata_does_not_stall_other_entries(self):
         self.entry({"chat_id": OWNER, "text": "bad", "next_attempt": "never"})

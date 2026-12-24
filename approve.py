@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Approve a pairing code, list pending codes, or manage users and roles.
   python3 approve.py <CODE>                 approve a pending code as member (default)
-  python3 approve.py <CODE> --admin         approve a pending code as admin
-  python3 approve.py <CODE> --role admin|member
+  python3 approve.py <CODE> --admin --user-id <id>  approve a pending code as admin
+  python3 approve.py <CODE> --role admin|member  (admin requires --user-id <id>)
   python3 approve.py --list                 show users with roles, and pending codes
   python3 approve.py --add <id> [--admin | --role admin|member]   add a numeric Telegram user id
   python3 approve.py --role <id> admin|member                     change an approved user's role
@@ -42,7 +42,7 @@ def main(a):
         with state(write=False) as s:
             _show(s)
             for c, p in s["pending"].items():
-                print(f"pending {c}: user_id={p['user_id']} username={p.get('username')} name={p.get('first_name')}")
+                print(f"pending {c}: user_id={p['user_id']} username={p.get('username')!a} name={p.get('first_name')!a}")
         return 0
     if a[0] == "--role" and len(a) == 3 and a[2] in ROLES:
         ok, note = set_role(int(a[1]), a[2])
@@ -64,12 +64,19 @@ def main(a):
             _show(s)
         return 0
     role = _role_flag(a) or "member"
+    expected = None
+    if role == "admin":
+        if len(a) != 3 or a[1] != "--user-id" or not a[2].isascii() or not a[2].isdigit():
+            print("Run --list, verify the account, then use <CODE> --admin --user-id <id>.")
+            return 1
+        expected = int(a[2])
+        a = a[:1]
     if len(a) != 1:
         print(__doc__); return 1
-    p = approve_code(a[0], role)
+    p = approve_code(a[0], role, expected_uid=expected)
     if not p:
-        print("Unknown or expired code."); return 1
-    print(f"Approved user_id={p['user_id']} role={p['role']} username={p.get('username')} name={p.get('first_name')}")
+        print("Unknown, expired or mismatched code."); return 1
+    print(f"Approved user_id={p['user_id']} role={p['role']} username={p.get('username')!a} name={p.get('first_name')!a}")
     return 0
 
 if __name__ == "__main__":

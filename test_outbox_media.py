@@ -12,8 +12,7 @@ class TestOutboxMedia(Base):
     def setUp(self):
         super().setUp()
         with relay.state() as s:
-            if GROUP not in s["seen_chats"]:
-                s["seen_chats"].append(GROUP)
+            s["admin_groups"][str(OWNER)] = [GROUP]
         self.uploads, self.text_calls = [], []
         self.upload_error = None
         self.mid = 100
@@ -269,6 +268,13 @@ class TestOutboxMedia(Base):
             self.assertNotIn("unsupported message", self.out.getvalue())
         finally:
             self._p.start()
+
+    def test_video_extension_allowlist(self):
+        for name, mime, want in (("a.exe", "video/mp4", ".mp4"), ("a.sh", "video/webm", ".webm"),
+                                 ("a.MOV", None, ".mov"), ("a.cmd", None, ".mp4")):
+            info = relay.extract_media({"video": {"file_id": "v", "file_name": name, "mime_type": mime}})
+            self.assertEqual(info["ext"], want)
+            self.assertEqual(info["file_name"], name)
 
     def test_member_video_not_downloaded(self):
         self._p.stop()
