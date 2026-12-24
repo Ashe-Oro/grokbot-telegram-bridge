@@ -143,6 +143,7 @@ class TestText(Base):
         self.upd(2, {"text": "just chatting"}, chat=g)
         self.upd(3, {"text": MENTION + " hi", "entities": [{"type": "mention", "offset": 0, "length": len(MENTION)}]}, chat=g)
         self.assertEqual([e["update_id"] for e in self.forwarded], [3])
+        self.assertEqual(self.out.getvalue().count("chat_type=group"), 1)
 
     def test_stranger_gets_pairing(self):
         self.upd(4, {"text": "hi"}, user=STRANGER)
@@ -836,6 +837,7 @@ class TestIncoming(Base):
         relay.MEMBER_THREADED = True
         relay.seed_allowlist(str(MEMBER), "")
         with patch.object(relay, "dispatch_jobs"):
+            self.upd(810, {"message_id": 6, "text": "private"})
             self.upd(811, {"text": "private"})
             self.upd(812, {"text": "private"}, user=MEMBER)
         relay.set_role(MEMBER, "admin")
@@ -849,11 +851,11 @@ class TestIncoming(Base):
         self.assertFalse(self.llm or self.forwarded)
         self.assertTrue(os.path.exists(os.path.join(directory, "failed", "813.json")))
         self.assertEqual(os.listdir(directory), ["failed"])
-        self.assertEqual([msg["chat_id"] for msg in self.sends()], [OWNER, MEMBER])
+        self.assertEqual([(msg["chat_id"], msg["reply_to_message_id"]) for msg in self.sends()],
+                         [(OWNER, 6), (OWNER, 7), (MEMBER, 7)])
         for msg in self.sends():
             self.assertIn("role changed", msg["text"])
             self.assertNotIn("private", msg["text"])
-            self.assertEqual(msg["reply_to_message_id"], 7)
 
     def test_role_change_no_group_notice_or_group_authorization(self):
         relay.seed_allowlist("", str(MEMBER))

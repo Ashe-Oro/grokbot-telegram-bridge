@@ -177,8 +177,9 @@ you prefer to limit delivery at Telegram, subject to Telegram's rules.
   outside the upload tree and version control. See the [persistence guide](docs/SETUP-GUIDE.md#persist-secrets-across-reboots).
 - The relay logger replaces configured token and key strings and matching
   Telegram bot URL tokens. Normal event logs record metadata and status
-  instead of bodies or transcripts. Filenames, service errors, configuration
-  errors and helper output may contain sensitive data. The logger cannot
+  instead of bodies or transcripts. The relay quotes outbox entry names and
+  escapes control and non-ASCII characters in them. Filenames, service errors,
+  configuration errors and helper output may contain sensitive data. The logger cannot
   redact arbitrary secrets or sanitize all process output. Protect logs and
   keep secrets out of messages, filenames, replies and URLs.
 
@@ -230,8 +231,9 @@ Prepared admin events are persisted in `incoming/<update_id>.json` before
 delivery. The relay checks admin status on dequeue and before each HTTP
 attempt and again after a failed batch. Revoked events are discarded and
 never switch to the member model. On a detected role change the relay
-attempts a notice only in the sender's original private chat, if still
-approved. It does not announce role changes to groups or contact removed
+attempts a notice for each discarded message in the sender's original
+private chat if the sender is still approved. It uses the original message
+ID when available. It does not announce role changes to groups or contact removed
 users. A failed notice does not requeue the work. These checks cannot recall
 in-flight requests or detect a temporary role change between checks. Check
 prior delivery and the new role's provider before deciding whether to resend.
@@ -289,8 +291,8 @@ holds up to 1000 events. A full queue leaves jobs pending for retry.
   HTTP client separately. The drain is serial and holds the lock during I/O.
   A slow upload delays other replies. `GROKBOT_UPLOAD_TIMEOUT` sets the
   socket timeout (default 300 seconds). Startup and `--check` require a
-  positive integer within the platform timeout range when set. There is no
-  overall delivery deadline.
+  positive integer within the platform timeout range when set. Use ASCII
+  digits only. There is no overall delivery deadline.
 
 ## Resource bounds and remaining gaps
 

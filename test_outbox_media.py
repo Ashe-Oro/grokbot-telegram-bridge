@@ -78,8 +78,24 @@ class TestOutboxMedia(Base):
         self.assertEqual(self.text_calls, [{"chat_id": GROUP, "text": "hello",
                                            "reply_to_message_id": 3, "allow_sending_without_reply": True}])
         self.assertEqual(self.pending(), [])
-        self.assertIn("sent reply 1.json", self.out.getvalue())
+        self.assertIn("sent reply '1.json'", self.out.getvalue())
         self.assertNotIn("media=", self.out.getvalue())
+
+    def test_outbox_filenames_are_escaped_in_logs(self):
+        sent, rejected, deferred = [f"{n}é\r\n\x1b[31m.json" for n in range(3)]
+        self.write(sent, {"chat_id": OWNER, "text": "ok"})
+        self.write(rejected, {"chat_id": OWNER, "text": None})
+        self.write(deferred, {"chat_id": OWNER, "media_path": self.media("clip", b"x")})
+        self.upload_error = urllib.error.URLError("down")
+        relay.drain_outbox_once()
+        log = self.out.getvalue()
+        self.assertIn(f"sent reply {sent!a} ", log)
+        self.assertIn(f"outbox rejected {rejected!a}:", log)
+        self.assertIn(f"reply {deferred!a} deferred:", log)
+        self.assertNotRegex(log, r"[\r\x1b]")
+        self.assertEqual(len(log.splitlines()), 3)
+        self.assertEqual(self.failed(), [rejected])
+        self.assertEqual(self.pending(), [deferred])
 
     def test_text_reply_reference_only_on_first_chunk(self):
         for n, bad in enumerate(({"text": 3}, {"text": "hi", "reply_to_message_id": "3"},

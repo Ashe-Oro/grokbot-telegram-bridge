@@ -316,12 +316,13 @@ def upload_dir():
 def upload_timeout():
     raw = os.environ.get("GROKBOT_UPLOAD_TIMEOUT") or "300"
     try:
-        seconds = int(raw)
+        seconds = int(raw) if re.fullmatch(r"[0-9]+", raw) else 0
         if 1 <= seconds <= threading.TIMEOUT_MAX:
             return seconds
     except ValueError:
         pass
-    raise OutboxReject("GROKBOT_UPLOAD_TIMEOUT must be a positive integer within the platform timeout range")
+    raise OutboxReject("GROKBOT_UPLOAD_TIMEOUT must be a positive integer within the platform timeout range "
+                       "(ASCII digits only)")
 
 @contextmanager
 def open_attachment(path):
@@ -1455,12 +1456,12 @@ def _drain_outbox_locked(directory):
                 send_text(chat_id, follow[sent:], r.get("reply_to_message_id") if first else None, progress)
             typing_stop(name)
             os.remove(work)
-            log(f"sent reply {name} chat_id={chat_id}" + (f" media={media['type']} size={media['size']}" if media else ""))
+            log(f"sent reply {name!a} chat_id={chat_id}" + (f" media={media['type']} size={media['size']}" if media else ""))
         except OutboxReject as e:
             fail_outbox(work, name, str(e))
         except TgError as e:
             if e.status == 429 or e.status == 0 or e.status >= 500:
-                log(f"reply {name} deferred: {e}")
+                log(f"reply {name!a} deferred: {e}")
                 r["next_attempt"] = time.time() + (e.retry_after or 5)
                 atomic_json(work, r)
                 return

@@ -282,7 +282,7 @@ with patch.object(relay, "load_dotenv"), patch.object(relay, "tg", return_value=
              patch.object(bridge_config, "DOTENV_PATH", str(self.secrets.parent / ".env")), \
              patch.object(relay, "secure_runtime") as setup, patch.object(relay, "tg") as tg:
             for args in (["relay.py"], ["relay.py", "--check"]):
-                for value in ("300s", "2.5", "0", "-1", "9" * 100):
+                for value in ("300s", "2.5", "0", "-1", "9" * 100, "3_00", '" 300 "', "+300", "３００"):
                     Path(bridge_config.DOTENV_PATH).write_text(f"GROKBOT_UPLOAD_TIMEOUT={value}\n")
                     Path(bridge_config.DOTENV_PATH).chmod(0o600)
                     os.environ.pop("GROKBOT_UPLOAD_TIMEOUT", None)

@@ -500,13 +500,13 @@ on, or it was turned off on the wrong bot (BotFather asks you to pick from a
 list). Disable privacy on the bot whose token the relay is using, then
 **remove the bot from the group and add it again** — Telegram applies the
 privacy setting at join time. `python3 relay.py --check` prints
-`can_read_all_group_messages` for the token actually in use. Also check
-`relay.log`: a line that a group message arrived but was "not addressed" means
-Telegram is delivering and the sender forgot to @mention the bot or reply to
-it. No group lines at all usually means privacy or a re-add is still needed.
+`can_read_all_group_messages` for the token actually in use. Send a fresh
+text message that @mentions the bot or replies to it, then check `relay.log`
+for `chat_type=group` or `chat_type=supergroup`. The relay silently ignores
+unaddressed group messages, so you cannot use them to test delivery.
 
 **No reply in a DM after pairing.** Give it up to a minute. Then check
-`relay.log` (it records statuses, not secrets or message text) and that the
+the delivery status in `relay.log` (keep this log private) and verify that the
 webhook URL and key are set for the inbound routine. A missing or stale key is
 a common cause. Restart with `./stop.sh && ./start.sh` after updating the
 secrets file (or `.env`).

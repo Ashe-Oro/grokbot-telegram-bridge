@@ -155,7 +155,9 @@ persistence see [the walkthrough](SETUP-GUIDE.md#persist-secrets-across-reboots)
 See [upgrade steps](../README.md#upgrading) before updating an existing installation.
 
 Both startup and `--check` validate the upload timeout before contacting
-Telegram. Use whole seconds without a suffix, for example `300`.
+Telegram. Use only ASCII digits for the value, for example `300`. The
+`.env` reader trims spaces around unquoted values. Spaces inside quotes or
+in an exported value, signs, underscores and suffixes are invalid.
 
 ### 4. (Optional) Voice notes
 
@@ -437,8 +439,8 @@ three attempts each) or a failed batch past 24 hours, the event moves to
 `incoming/failed/` and the relay attempts a final notice. The live queue is limited
 to 1000 events; a full incoming queue leaves work in jobs/ for retry. Pairing-only pauses webhook
 delivery. Jobs with a changed role and webhook events from former admins are
-discarded when detected. The relay tries to notify still-approved DM senders
-in the original chat. Check for prior delivery and use `/whoami` to check
+discarded when detected. The relay tries to reply to each discarded DM
+if the sender is still approved. Check for prior delivery and use `/whoami` to check
 the current role before deciding whether to resend. Legacy jobs without an admission
 role go to `jobs/failed/`.
 

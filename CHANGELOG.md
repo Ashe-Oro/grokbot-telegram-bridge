@@ -10,13 +10,15 @@ Security changes for [existing installations](README.md#upgrading)
   actual upload size. It rejects upload trees containing either credential
   path. Multipart uploads reuse the file buffer and preserve Unicode
   alphanumerics. Startup and `--check` reject invalid `GROKBOT_UPLOAD_TIMEOUT`
-  values. Use a positive integer in seconds (default 300).
+  values. Use a positive number of seconds in ASCII digits only (default 300).
 - Retry records now live in private `outbox-work/`. Exclusive temporary files
   protect writes. Producer progress, invalid Unicode and null text-only replies
   are rejected. Saved upload progress allows text retries after attachment
   deletion. Lost acknowledgments can still duplicate a file or text.
   The relay recreates missing `outbox/failed/`, limits repeated move warnings
   and can isolate rejected private work in `outbox-work/failed/`.
+  Outbox logs now quote and escape filenames on success and deferral as well
+  as rejection.
 - Filter unaddressed groups before queuing. Bind jobs to their admission role.
   Drop revoked webhook events. On role changes, attempt a notice for
   still-approved DM senders. Review legacy jobs without roles and old

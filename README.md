@@ -260,8 +260,8 @@ The webhook receives `kind: "document"` and the absolute `media_path`.
    Remove old secrets-file hooks from `~/.bashrc`, check
    [credential syntax](docs/SETUP-GUIDE.md#persist-secrets-across-reboots)
    and rotate exposed credentials. If set, `GROKBOT_UPLOAD_TIMEOUT` must be
-   a positive integer in seconds (default 300). Run `python3 relay.py --check`
-   and restart with `./start.sh`.
+   a positive integer in seconds written with ASCII digits only (default
+   `300`). Run `python3 relay.py --check` and restart with `./start.sh`.
 3. Update routine prompts to stage outgoing files in the new directory.
    Keep `outbox-work/` relay-only and clean up staged uploads yourself.
    For both text and media, use currently approved DM users or groups where a
