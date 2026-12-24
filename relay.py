@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Grok Bot Telegram bridge: long-polls Telegram, forwards allowed text, photo and
-voice messages to a Grok Bot webhook routine, and sends replies from outbox/.
-Photos and audio are saved under media/<update_id>/; voice is transcribed locally by
+"""Grok Bot Telegram bridge: long-polls Telegram, forwards allowed text, photo,
+video and voice messages to a Grok Bot webhook routine, and sends replies from outbox/.
+Photos, videos and audio are saved under media/<update_id>/; voice is transcribed locally by
 transcriber.py (faster-whisper in a separate venv) in a long-lived subprocess.
+Outbox replies may attach a local photo, video, document or audio file.
 
 Configuration comes from environment variables (see .env.example).
 Secrets come only from the environment; nothing secret is logged or saved.
@@ -24,6 +25,9 @@ CODE_TTL = 24 * 3600
 MAX_TEXT = 4096
 MEDIA = os.path.join(HOME, "media")
 MAX_FILE = 20 * 1024 * 1024          # Telegram Bot API getFile limit
+MAX_UPLOAD = 50 * 1024 * 1024        # Telegram Bot API upload limit for bots
+MAX_CAPTION = 1024                   # Telegram caption limit
+MAX_PHOTO_UPLOAD = 10 * 1024 * 1024  # Telegram sendPhoto limit; larger images go as documents
 MAX_VOICE_SECONDS = float(os.environ.get("GROKBOT_ASR_MAX_SECONDS") or "600")
 MEDIA_TTL = 7 * 24 * 3600
 BOT_NAME = os.environ.get("GROKBOT_BOT_NAME") or "The bot"
@@ -307,6 +311,127 @@ def send_text(chat_id, text, reply_to=None, progress=None):
             progress(min(i + MAX_TEXT, len(text)))
         remember_chat(chat_id)
 
+SEND_MEDIA = {"photo": ("sendPhoto", "photo"), "video": ("sendVideo", "video"),
+              "document": ("sendDocument", "document"), "audio": ("sendAudio", "audio")}
+MEDIA_EXT_TYPES = {".jpg": "photo", ".jpeg": "photo", ".png": "photo", ".webp": "photo",
+                   ".mp4": "video", ".mov": "video", ".mp3": "audio", ".m4a": "audio", ".ogg": "audio"}
+
+class OutboxReject(Exception):
+    """A bad outbox reply; the message is a short reason safe to log."""
+
+def outbox_media(r):
+    """Validate the optional media_path/media_type of an outbox reply.
+    Returns None for text-only replies, else dict(path, type, size, name)."""
+    if "media_path" not in r or r["media_path"] is None:
+        if r.get("media_type") is not None:
+            raise OutboxReject("media_type without media_path")
+        return None
+    path = r["media_path"]
+    if not isinstance(path, str) or not path.strip():
+        raise OutboxReject("invalid media_path")
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        raise OutboxReject("media_path does not exist") from None
+    except (OSError, ValueError) as e:
+        raise OutboxReject(f"media_path unreadable ({type(e).__name__})") from None
+    if stat.S_ISLNK(info.st_mode):
+        raise OutboxReject("media_path is a symlink")
+    if not stat.S_ISREG(info.st_mode):
+        raise OutboxReject("media_path is not a regular file")
+    mtype = r.get("media_type")
+    if mtype is None:
+        mtype = MEDIA_EXT_TYPES.get(os.path.splitext(path)[1].lower(), "document")
+    if mtype not in SEND_MEDIA:
+        raise OutboxReject("invalid media_type")
+    if mtype == "photo" and info.st_size > MAX_PHOTO_UPLOAD:
+        mtype = "document"          # Telegram rejects photos over 10 MB
+    if info.st_size > MAX_UPLOAD:
+        raise OutboxReject(f"media file is {info.st_size} bytes, over Telegram's 50 MB upload limit")
+    if info.st_size == 0:
+        raise OutboxReject("media file is empty")
+    return {"path": path, "type": mtype, "size": info.st_size, "name": os.path.basename(path)}
+
+def read_media_bytes(media):
+    """Open without following symlinks and re-check type and size at send time."""
+    try:
+        fd = os.open(media["path"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        raise OutboxReject(f"media_path unreadable ({type(e).__name__})") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OutboxReject("media_path is not a regular file")
+        if info.st_size > MAX_UPLOAD:
+            raise OutboxReject(f"media file is {info.st_size} bytes, over Telegram's 50 MB upload limit")
+        if info.st_size == 0:
+            raise OutboxReject("media file is empty")
+        with os.fdopen(fd, "rb") as f:
+            fd = None
+            data = f.read(MAX_UPLOAD + 1)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if len(data) > MAX_UPLOAD:
+        raise OutboxReject("media file over Telegram's 50 MB upload limit")
+    if not data:
+        raise OutboxReject("media file is empty")
+    return data
+
+def tg_upload(method, params, file_field, filename, data, timeout=300):
+    token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
+    boundary = "----grokbot" + secrets.token_hex(16)
+    safe_name = re.sub(r'[^A-Za-z0-9._-]', "_", filename) or "file"
+    parts = []
+    for k, v in params.items():
+        if v is None:
+            continue
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n'.encode()
+                     + str(v).encode("utf-8") + b"\r\n")
+    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{file_field}"; '
+                 f'filename="{safe_name}"\r\nContent-Type: application/octet-stream\r\n\r\n'.encode()
+                 + data + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    body = b"".join(parts)
+    try:
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/{method}", data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
+                     "Content-Length": str(len(body))})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as e:
+        try:
+            rbody = json.loads(e.read())
+        except Exception:
+            rbody = {"description": e.reason}
+        ra = (rbody.get("parameters") or {}).get("retry_after")
+        raise TgError(e.code, rbody.get("description", "error"), ra) from None
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as e:
+        raise TgError(0, f"network: {type(e).__name__}") from None
+    except ValueError:
+        raise TgError(0, "invalid token or URL") from None
+    try:
+        rbody = json.loads(raw)
+    except ValueError:
+        raise TgError(0, "invalid response") from None
+    if not rbody.get("ok"):
+        raise TgError(200, rbody.get("description", "not ok"))
+    return rbody["result"]
+
+def send_media(chat_id, media, caption, reply_to=None):
+    method, field = SEND_MEDIA[media["type"]]
+    data = read_media_bytes(media)
+    p = {"chat_id": chat_id, "caption": caption or None}
+    if reply_to:
+        p["reply_to_message_id"] = reply_to
+        p["allow_sending_without_reply"] = "true"
+    if media["type"] == "video":
+        p["supports_streaming"] = "true"
+    result = tg_upload(method, p, field, media["name"], data)
+    remember_chat(chat_id)
+    return result.get("message_id") if isinstance(result, dict) else None
+
 def remember_chat(chat_id):
     with state() as s:
         if int(chat_id) not in s["seen_chats"]:
@@ -326,6 +451,7 @@ def chat_action(chat_id, action="typing"):
 # ---------- media ----------
 IMG_EXT = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif",
            "image/heic": ".heic", "image/heif": ".heif", "image/bmp": ".bmp", "image/tiff": ".tif"}
+VID_EXT = {"video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm", "video/x-matroska": ".mkv"}
 AUD_EXT = {"audio/ogg": ".ogg", "audio/mpeg": ".mp3", "audio/mp4": ".m4a", "audio/x-m4a": ".m4a",
            "audio/aac": ".aac", "audio/wav": ".wav", "audio/x-wav": ".wav", "audio/flac": ".flac",
            "audio/webm": ".webm", "audio/opus": ".opus"}
@@ -346,6 +472,13 @@ def extract_media(msg):
     if d and (d.get("mime_type") or "").lower().startswith("image/"):
         return {"kind": "photo", "file_id": d["file_id"], "size": d.get("file_size"),
                 "ext": _ext(d.get("file_name"), d.get("mime_type"), IMG_EXT, ".img"), "mime": d.get("mime_type")}
+    v = msg.get("video")
+    if v:
+        # Regular videos are saved like documents (no transcription).
+        mime, name = v.get("mime_type"), v.get("file_name")
+        return {"kind": "document", "source_field": "video", "file_id": v["file_id"],
+                "size": v.get("file_size"), "mime": mime, "file_name": name,
+                "ext": _ext(name, mime, VID_EXT, ".mp4")}
     for field, default in (("voice", ".ogg"), ("audio", ".mp3"), ("video_note", ".mp4")):
         a = msg.get(field)
         if a:
@@ -914,7 +1047,7 @@ class Bot:
             return
         media = None if "text" in msg else extract_media(msg)
         if "text" not in msg and not media:
-            return  # edits, stickers, video, joins, etc. are ignored
+            return  # edits, stickers, non-image documents, joins, etc. are ignored
         user, chat = msg.get("from") or {}, msg["chat"]
         if user.get("is_bot") or "id" not in user:
             return
@@ -971,6 +1104,10 @@ class Bot:
             send_text(chat["id"], f"user_id={uid} chat_id={chat['id']} role={role}", mid)
             return
         if role != "admin":
+            if media and media["kind"] == "document":
+                send_text(chat["id"], "I can only open videos from admins. Please describe it in a message or ask an admin.", mid)
+                log(f"update_id={upd['update_id']} role=member kind=document not supported; replied")
+                return
             self.handle_member(upd, msg, user, chat, text, media, kind)
             return
         event = {"source": "telegram", "update_id": upd["update_id"],
@@ -990,6 +1127,11 @@ class Bot:
         if current != "admin":
             typing_stop(name)
             if current == "member":
+                if media and media["kind"] == "document":
+                    typing_stop(name)
+                    send_text(chat["id"], "I can only open videos from admins. Please describe it in a message or ask an admin.", msg.get("message_id"))
+                    log(f"update_id={upd['update_id']} role=member kind=document not supported; replied")
+                    return
                 self.handle_member(upd, msg, user, chat, text, media, kind, prepared=event)
             return
         log(f"update_id={upd['update_id']} role=admin path=webhook")
@@ -1017,6 +1159,11 @@ class Bot:
                         VISION_MIME.get(os.path.splitext(image_path)[1].lower())):
                     text = "[sent a photo I can't view]" + (f" {text}" if text else "")
                     image_path = None
+            elif media["kind"] == "document":
+                typing_stop(name)
+                send_text(chat["id"], "I can only open videos from admins. Please describe it in a message or ask an admin.", mid)
+                log(f"update_id={uidd} role=member kind=document not supported; replied")
+                return
             else:
                 text = ev["text"].replace("; the audio file is at media_path", "")
         with state(write=False) as s:
@@ -1054,6 +1201,10 @@ class Bot:
         event["media_path"], event["media_mime"], event["media_size"] = path, media.get("mime"), size
         if media["kind"] == "photo":
             log(f"update_id={uidd} kind=photo saved size={size}")
+            return True
+        if media["kind"] == "document":
+            event["file_name"] = media.get("file_name")
+            log(f"update_id={uidd} kind=document saved size={size}")
             return True
         event["media_duration"] = media.get("duration")
         event["voice_source"] = media.get("source_field")
@@ -1175,8 +1326,19 @@ def _drain_outbox_locked():
             if len(raw) > OUTBOX_MAX_BYTES:
                 raise ValueError("oversized file")
             r = json.loads(raw)
-            chat_id, text = int(r["chat_id"]), str(r["text"])
-            if not text.strip() or len(text) > OUTBOX_MAX_BYTES:
+            chat_id = int(r["chat_id"])
+            try:
+                media = outbox_media(r)
+            except OutboxReject as e:
+                fail_outbox(path, name, str(e))
+                continue
+            if media and "text" not in r:
+                r["text"] = ""
+            text = "" if media and r.get("text") is None else str(r["text"])
+            if media:
+                if len(text) > OUTBOX_MAX_BYTES:
+                    raise ValueError("oversized text")
+            elif not text.strip() or len(text) > OUTBOX_MAX_BYTES:
                 raise ValueError("empty or oversized text")
         except FileNotFoundError:
             continue
@@ -1196,18 +1358,29 @@ def _drain_outbox_locked():
         if retry_at > time.time():
             continue
         sent = r.get("sent_chars", 0)
-        if type(sent) is not int or not 0 <= sent <= len(text):
+        # With media, text up to 1024 chars is the caption; longer text follows as a separate message.
+        follow = text if (not media or len(text) > MAX_CAPTION) else ""
+        if type(sent) is not int or not 0 <= sent <= len(follow):
             fail_outbox(path, name, "invalid sent_chars")
             continue
         def progress(count):
             r["sent_chars"] = sent + count
             atomic_json(path, r)
         try:
-            if sent < len(text):
-                send_text(chat_id, text[sent:], r.get("reply_to_message_id") if not sent else None, progress)
+            if media and not r.get("media_sent"):
+                try:
+                    send_media(chat_id, media, "" if follow else text, r.get("reply_to_message_id"))
+                except OutboxReject as e:
+                    fail_outbox(path, name, str(e))
+                    continue
+                r["media_sent"] = True
+                atomic_json(path, r)
+            if follow.strip() and sent < len(follow):
+                first = not sent and not media
+                send_text(chat_id, follow[sent:], r.get("reply_to_message_id") if first else None, progress)
             typing_stop(name)
             os.remove(path)
-            log(f"sent reply {name} chat_id={chat_id}")
+            log(f"sent reply {name} chat_id={chat_id}" + (f" media={media['type']} size={media['size']}" if media else ""))
         except TgError as e:
             if e.status == 429 or e.status == 0 or e.status >= 500:
                 log(f"reply {name} deferred: {e}")

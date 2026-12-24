@@ -3,8 +3,8 @@
 This is the full setup and operations guide for the [Grok Bot Telegram bridge](../README.md). Start with the README if you just want the short version. The fastest path is to paste the short prompt in [SETUP-PROMPT.md](../SETUP-PROMPT.md) (also at the top of the README) into your existing Grok Bot; that bot creates a dedicated setup bot, and the new bot walks the human through [SETUP-GUIDE.md](SETUP-GUIDE.md) one step at a time. No GitHub account is needed.
 
 A small relay that puts a [Grok Bot](https://cursor.com/help/grok-bot) in Telegram. People
-you approve can message the bot in a DM or @mention it in a group, send photos and voice
-notes, and get answers back in the same chat.
+you approve can message the bot in a DM or @mention it in a group, send photos, videos,
+and voice notes, and get answers back in the same chat.
 
 **Where it runs.** The bridge is meant to run on your Grok Bot's own always-on Linux
 computer. Ask your Grok Bot to set it up and start it there. Nothing needs to run on your
@@ -65,8 +65,9 @@ sequenceDiagram
   run of your routine. Members' messages are never forwarded; see
   [Roles](#roles-admins-and-members). A 200 only means the run started. The reply comes later.
 - **Outbound:** the bot writes a small JSON file into `outbox/`. The relay sends it with
-  `sendMessage` and deletes it. That is why the bridge and the bot must share a filesystem
-  (see [Limitations](#limitations)).
+  `sendMessage`, or with `sendPhoto`, `sendVideo`, `sendDocument`, or `sendAudio` when the
+  reply attaches a local file, then deletes it. That is why the bridge and the bot must
+  share a filesystem (see [Limitations](#limitations)).
 - **Typing:** as soon as a message is accepted, the relay starts Telegram's "typing..."
   indicator and refreshes it every 4 seconds until the outbox reply is sent or moved to
   `outbox/failed/`, forwarding fails, or `GROKBOT_TYPING_MAX` seconds have passed
@@ -259,22 +260,26 @@ version:
 
 **Event fields** (POST body): `source`, `update_id`, `chat_id`, `chat_type`, `chat_title`,
 `message_id`, `user_id`, `username`, `first_name`, `date`, `kind` (`text` / `photo` /
-`voice`), `text`, `reply_file`, `media_path`, `transcript`, `role` (always `admin`; members
+`document` / `voice`), `text`, `reply_file`, `media_path`, `transcript`, `role` (always `admin`; members
 never reach the webhook), and for media `media_mime`,
-`media_size`, plus `media_duration`, `voice_source`, `transcript_error` for voice.
+`media_size`, plus `file_name` for videos, and `media_duration`, `voice_source`, `transcript_error` for voice.
 
 **Reply contract:**
 
 1. Write `{"chat_id": <from event>, "text": "<reply>", "reply_to_message_id": <message_id>}`
-   to `<reply_file>.tmp`.
+   to `<reply_file>.tmp`. To attach a local photo, video, document, or audio file, add
+   `"media_path": "<absolute path>"` and optionally `"media_type"`. `text` may be omitted
+   when a file is attached.
 2. Rename it to `<reply_file>` (which is `outbox/<update_id>.json`).
 
 The relay only picks up files ending in `.json` that are at least half a second old, so a
 rename is atomic and a half-written reply is never sent. Text over 4096 characters is split
-into several messages. A malformed file, or one Telegram rejects with a 4xx, moves to
-`outbox/failed/`. On a 429, 5xx, or network error the claimed work file stays and is retried from
-the last acknowledged chunk; `retry_after` delays the next attempt. Outbox JSON
-and text are capped at 1 MiB; symlinks and non-regular files are rejected.
+into several messages. A malformed file, a missing or unsafe media file, or one Telegram
+rejects with a 4xx, moves to `outbox/failed/`. On a 429, 5xx, or network error the claimed
+work file stays and is retried from the last acknowledged chunk; `retry_after` delays the
+next attempt. If a media upload succeeded and a follow-up text fails temporarily, the retry
+sends only the remaining text. Outbox JSON and text are capped at 1 MiB; symlinks and
+non-regular files are rejected.
 
 ## Group behavior
 
@@ -309,7 +314,11 @@ and text are capped at 1 MiB; symlinks and non-regular files are rejected.
 - **Retention:** cleanup runs once a minute and after worker jobs. Media older than
   7 days is removed, then oldest media is removed until below the 512 MiB quota.
 - The bot shows "typing…" while it downloads and transcribes.
-- Stickers, video, edits, and other update types are ignored.
+- **Regular videos** (`message.video`) are downloaded the same way as photos and forwarded
+  to admins with `kind: "document"`, the caption as `text`, `media_path`, and `file_name`.
+  Members cannot send videos for the chat model to read; they are asked to describe the
+  video or ask an admin. The 20 MB download limit applies.
+- Stickers, non-image documents, edits, and other update types are ignored.
 
 ## Proactive messages from routines
 
@@ -370,6 +379,7 @@ sudo systemctl enable --now grokbot-telegram-bridge
 
 ```bash
 python3 test_media.py
+python3 test_outbox_media.py
 python3 test_transcriber.py
 python3 test_permissions.py
 python3 test_start_secrets.py
@@ -390,8 +400,9 @@ or key reached the logs or any file on disk.
 - **Usage.** One admin message is one routine run; one member message is one chat-model
   API call billed to `GROKBOT_MEMBER_LLM_API_KEY`. A chatty group can use a lot of your plan;
   keep an eye on usage.
-- **Text replies only.** The bot can't send photos or files back, edit messages, or react.
-  Edited messages and reactions from users are ignored.
+- **No edits or reactions.** The bot can send text and attach one local photo, video,
+  document, or audio file. It can't edit messages or react. Edited messages and reactions
+  from users are ignored.
 - **Shared filesystem.** The bot must be able to write to `outbox/` and read `media/` at the
   same absolute paths the relay uses. That's why the intended setup is the bot's own
   always-on computer. Running the relay somewhere else (a VPS, a home server) would need
@@ -437,7 +448,7 @@ Not built yet. Contributions welcome.
 
 - An opt-in "all messages" group mode (respond without a mention)
 - Per-user and per-chat rate limits and a daily run budget
-- Sending photos and files back, editing messages, reactions
+- Editing messages, reactions
 - A hosted or remote relay that doesn't need a shared filesystem
 - Per-chat allowlists (allow a whole group instead of individual users)
 

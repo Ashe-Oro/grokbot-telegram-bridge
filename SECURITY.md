@@ -237,9 +237,12 @@ user id, or an id in `GROKBOT_OUTBOX_CHATS` (comma/space separated). Unknown
 chat ids move to `outbox/failed/`. Use the override for a first proactive message
 to a group the relay has not seen. Successful sends record the chat in state.json.
 
-Same-UID writers can still send arbitrary text to allowed chats and can modify
-state. Keep outbox write access limited to trusted senders; file modes restrict
-other accounts, not processes sharing the relay's UID.
+Same-UID writers can still send arbitrary text to allowed chats, attach a local
+file named by `media_path`, and modify state. Keep outbox write access limited
+to trusted senders; file modes restrict other accounts, not processes sharing
+the relay's UID. Media uploads reject missing files, directories, symlinks,
+empty files, and files over 50 MB, and they open the file without following
+symlinks.
 
 Outbox reads reject symlinks and non-regular files, cap JSON and text at 1 MiB,
 and claim entries under an exclusive drain lock. Interrupted work files are recovered

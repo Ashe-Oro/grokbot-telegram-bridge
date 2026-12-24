@@ -86,7 +86,7 @@ sequenceDiagram
         R->>L: plain chat completion (text and photo only)
         L-->>R: reply text
     end
-    R->>U: sendMessage (and keep "typing..." until then)
+    R->>U: send text or an attached photo, video, document, or audio file
 ```
 
 ## Features
@@ -104,8 +104,13 @@ sequenceDiagram
   approve them on the machine or with `/approve` in Telegram.
 - **Admin and member roles, with a hard boundary.** See [Roles](#roles) below.
 - **Photos.** Downloaded to disk so the bot can look at the image.
+- **Incoming videos.** Regular Telegram videos are saved to disk and forwarded
+  to admins so the bot can open the file.
 - **Voice notes.** Transcribed locally with faster-whisper; the bot sees the
   transcript.
+- **Outgoing media.** An outbox reply can attach a local photo, video, document,
+  or audio file, with optional caption text. Text-only replies still work as
+  before.
 - **Persistent typing indicator.** Telegram's "typing..." refreshes until the
   reply is sent, or until a configurable cap (default 180s).
 - **Auto-restart.** A watchdog restarts the relay if it crashes. On the Grok Bot
@@ -201,6 +206,48 @@ model (and so leave the machine for that model's API). Use a dedicated bot with
 only the access it needs, keep the admin list short, and treat the Telegram
 token, webhook key, and member LLM key like passwords. Details, including how to report
 a vulnerability, are in [SECURITY.md](SECURITY.md).
+
+## Sending photos, videos, and files
+
+The receiving bot still writes `outbox/<update_id>.json`. A text reply looks like:
+
+```json
+{"chat_id": 123456789, "text": "Hi!", "reply_to_message_id": 5}
+```
+
+To attach one local file, add `media_path`. `text` is optional and becomes the
+caption. `media_type` is optional (`photo`, `video`, `document`, or `audio`); if
+you omit it, the relay infers the type from the file extension.
+
+```json
+{"chat_id": -1001234567890, "media_path": "/path/to/clip.mp4"}
+```
+
+```json
+{"chat_id": -1001234567890, "text": "Here is the clip.", "media_path": "/path/to/clip.mp4", "media_type": "video"}
+```
+
+- `media_path` must be an existing regular file. Missing files, directories,
+  symlinks, and empty files are rejected and moved to `outbox/failed/`.
+- Uploads use Telegram's `sendPhoto`, `sendVideo`, `sendDocument`, or
+  `sendAudio`. A photo over 10 MB is sent as a document. Files over 50 MB are
+  rejected. The 20 MB limit still applies only to files downloaded from Telegram.
+- Captions longer than 1024 characters send the file without a caption, then the
+  full text as a separate message.
+- Destination checks, retries, and atomic writes are the same as for text
+  replies. If the file was sent and a follow-up text fails temporarily, the retry
+  sends only the remaining text.
+
+Incoming regular videos are saved under `media/<update_id>/` and forwarded to
+admins with `kind: "document"` and the absolute `media_path`.
+
+## Release notes
+
+### December 24, 2026
+
+The outbox can send photos, videos, documents, and audio, not only text.
+Incoming regular Telegram videos are saved instead of being dropped. See
+[CHANGELOG.md](CHANGELOG.md) and [Sending photos, videos, and files](#sending-photos-videos-and-files).
 
 ## Docs
 

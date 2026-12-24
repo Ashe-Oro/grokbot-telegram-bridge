@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Offline tests for outgoing media in the outbox (Telegram mocked; nothing is sent).
+Run: python3 test_outbox_media.py"""
+import email.parser, email.policy, json, os, time, unittest, urllib.error
+from unittest.mock import patch
+
+from test_media import Base, FakeResp, FAKE_TOKEN, OWNER, MEMBER, relay
+
+GROUP = -1001234567890
+
+class TestOutboxMedia(Base):
+    def setUp(self):
+        super().setUp()
+        with relay.state() as s:
+            if GROUP not in s["seen_chats"]:
+                s["seen_chats"].append(GROUP)
+        self.uploads, self.text_calls = [], []
+        self.upload_error = None
+        self.mid = 100
+        def urlopen(req, timeout=None):
+            self.uploads.append(req)
+            if self.upload_error:
+                raise self.upload_error
+            self.mid += 1
+            return FakeResp(json.dumps({"ok": True, "result": {"message_id": self.mid}}).encode())
+        self._p = patch("urllib.request.urlopen", urlopen); self._p.start()
+        orig = relay.tg
+        def tg(method, params=None, timeout=35):
+            if method == "sendMessage":
+                self.text_calls.append(params)
+                self.mid += 1
+                return {"message_id": self.mid}
+            return orig(method, params, timeout)
+        relay.tg = tg
+
+    def tearDown(self):
+        self._p.stop()
+        super().tearDown()
+
+    def write(self, name, obj):
+        p = os.path.join(relay.OUTBOX, name)
+        with open(p, "w") as f:
+            json.dump(obj, f)
+        old = time.time() - 5
+        os.utime(p, (old, old))
+        return p
+
+    def media(self, name, data):
+        p = os.path.join(self.tmp, name)
+        with open(p, "wb") as f:
+            f.write(data)
+        return p
+
+    def failed(self):
+        return sorted(os.listdir(relay.FAILED))
+
+    def pending(self):
+        return sorted(n for n in os.listdir(relay.OUTBOX) if n.endswith((".json", ".work")))
+
+    def parts(self, req):
+        ctype = req.get_header("Content-type")
+        msg = email.parser.BytesParser(policy=email.policy.HTTP).parsebytes(
+            b"Content-Type: " + ctype.encode() + b"\r\n\r\n" + req.data)
+        out = {}
+        for part in msg.iter_parts():
+            out[part.get_param("name", header="content-disposition")] = (
+                part.get_payload(decode=True), part.get_filename())
+        return out
+
+    def method(self, req):
+        return req.full_url.rsplit("/", 1)[1]
+
+    def test_text_only_still_sendmessage(self):
+        self.write("1.json", {"chat_id": GROUP, "text": "hello", "reply_to_message_id": 3})
+        relay.drain_outbox_once()
+        self.assertEqual(self.uploads, [])
+        self.assertEqual(self.text_calls, [{"chat_id": GROUP, "text": "hello",
+                                           "reply_to_message_id": 3, "allow_sending_without_reply": True}])
+        self.assertEqual(self.pending(), [])
+        self.assertIn("sent reply 1.json", self.out.getvalue())
+        self.assertNotIn("media=", self.out.getvalue())
+
+    def test_video_calls_sendvideo_with_bytes(self):
+        data = b"\x00\x00\x00\x18ftypmp42" + os.urandom(2000)
+        v = self.media("clip.mp4", data)
+        self.write("2.json", {"chat_id": GROUP, "text": "Here is the clip", "media_path": v})
+        relay.drain_outbox_once()
+        self.assertEqual(len(self.uploads), 1)
+        req = self.uploads[0]
+        self.assertEqual(self.method(req), "sendVideo")
+        self.assertTrue(req.get_header("Content-type").startswith("multipart/form-data; boundary="))
+        parts = self.parts(req)
+        self.assertEqual(parts["video"][0], data)
+        self.assertEqual(parts["video"][1], "clip.mp4")
+        self.assertEqual(parts["chat_id"][0], str(GROUP).encode())
+        self.assertEqual(parts["caption"][0], b"Here is the clip")
+        self.assertEqual(self.text_calls, [])
+        self.assertEqual(self.pending(), [])
+        log = self.out.getvalue()
+        self.assertIn("media=video", log)
+        self.assertNotIn("Here is the clip", log)
+        self.assertNotIn(v, log)
+
+    def test_upload_larger_than_download_limit_allowed(self):
+        size = relay.MAX_FILE + 1024
+        self.assertLessEqual(size, relay.MAX_UPLOAD)
+        v = self.media("bigclip.mp4", b"x")
+        os.truncate(v, size)
+        m = relay.outbox_media({"media_path": v})
+        self.assertEqual((m["type"], m["size"]), ("video", size))
+        self.write("3.json", {"chat_id": GROUP, "media_path": v})
+        relay.drain_outbox_once()
+        self.assertEqual(self.method(self.uploads[0]), "sendVideo")
+        self.assertEqual(len(self.parts(self.uploads[0])["video"][0]), size)
+        self.assertNotIn("caption", self.parts(self.uploads[0]))
+
+    def test_photo_calls_sendphoto(self):
+        p = self.media("pic.PNG", b"\x89PNG fake")
+        self.write("4.json", {"chat_id": OWNER, "text": "", "media_path": p, "reply_to_message_id": 9})
+        relay.drain_outbox_once()
+        req = self.uploads[0]
+        self.assertEqual(self.method(req), "sendPhoto")
+        parts = self.parts(req)
+        self.assertEqual(parts["photo"][0], b"\x89PNG fake")
+        self.assertEqual(parts["reply_to_message_id"][0], b"9")
+
+    def test_type_inference_and_override(self):
+        cases = {"a.jpg": "photo", "a.jpeg": "photo", "a.webp": "photo", "a.mov": "video", "a.mp3": "audio",
+                 "a.m4a": "audio", "a.ogg": "audio", "a.pdf": "document", "a.bin": "document"}
+        for name, want in cases.items():
+            self.assertEqual(relay.outbox_media({"media_path": self.media(name, b"x")})["type"], want, name)
+        self.assertEqual(relay.outbox_media({"media_path": self.media("b.mp4", b"x"), "media_type": "document"})["type"], "document")
+        big = self.media("big.png", b"x")
+        os.truncate(big, relay.MAX_PHOTO_UPLOAD + 1)
+        self.assertEqual(relay.outbox_media({"media_path": big})["type"], "document")
+        d = self.media("doc.pdf", b"%PDF")
+        self.write("5.json", {"chat_id": GROUP, "media_path": d})
+        relay.drain_outbox_once()
+        self.assertEqual(self.method(self.uploads[-1]), "sendDocument")
+        self.assertIn("document", self.parts(self.uploads[-1]))
+        audio = self.media("note.mp3", b"ID3")
+        self.write("5b.json", {"chat_id": GROUP, "media_path": audio, "media_type": "audio"})
+        relay.drain_outbox_once()
+        self.assertEqual(self.method(self.uploads[-1]), "sendAudio")
+        self.assertIn("audio", self.parts(self.uploads[-1]))
+
+    def test_missing_media_goes_to_failed(self):
+        self.write("6.json", {"chat_id": GROUP, "text": "x", "media_path": os.path.join(self.tmp, "nope.mp4")})
+        relay.drain_outbox_once()
+        self.assertEqual(self.uploads, [])
+        self.assertEqual(self.failed(), ["6.json"])
+        self.assertIn("media_path does not exist", self.out.getvalue())
+
+    def test_directory_and_symlink_rejected(self):
+        d = os.path.join(self.tmp, "adir.mp4"); os.mkdir(d)
+        real = self.media("real.mp4", b"x")
+        link = os.path.join(self.tmp, "link.mp4"); os.symlink(real, link)
+        self.write("7.json", {"chat_id": GROUP, "media_path": d})
+        self.write("8.json", {"chat_id": GROUP, "media_path": link})
+        relay.drain_outbox_once()
+        self.assertEqual(self.uploads, [])
+        self.assertEqual(self.failed(), ["7.json", "8.json"])
+        log = self.out.getvalue()
+        self.assertIn("not a regular file", log); self.assertIn("is a symlink", log)
+
+    def test_empty_file_rejected(self):
+        empty = self.media("empty.mp4", b"")
+        self.write("8b.json", {"chat_id": GROUP, "media_path": empty})
+        relay.drain_outbox_once()
+        self.assertEqual(self.uploads, [])
+        self.assertEqual(self.failed(), ["8b.json"])
+        self.assertIn("media file is empty", self.out.getvalue())
+
+    def test_oversized_rejected(self):
+        big = self.media("huge.mp4", b"x")
+        os.truncate(big, relay.MAX_UPLOAD + 1)
+        self.write("9.json", {"chat_id": GROUP, "media_path": big})
+        relay.drain_outbox_once()
+        self.assertEqual(self.uploads, [])
+        self.assertEqual(self.failed(), ["9.json"])
+        self.assertIn("over Telegram's 50 MB upload limit", self.out.getvalue())
+
+    def test_exactly_50mb_allowed(self):
+        f = self.media("edge.mp4", b"x")
+        os.truncate(f, relay.MAX_UPLOAD)
+        self.assertEqual(relay.outbox_media({"media_path": f})["size"], relay.MAX_UPLOAD)
+
+    def test_invalid_media_type_rejected(self):
+        self.write("10.json", {"chat_id": GROUP, "media_path": self.media("c.mp4", b"x"), "media_type": "sticker"})
+        relay.drain_outbox_once()
+        self.assertEqual(self.failed(), ["10.json"])
+
+    def test_long_caption_sent_as_followup(self):
+        v = self.media("long.mp4", b"vid")
+        text = "y" * 1500
+        self.write("11.json", {"chat_id": GROUP, "text": text, "media_path": v, "reply_to_message_id": 4})
+        relay.drain_outbox_once()
+        parts = self.parts(self.uploads[0])
+        self.assertNotIn("caption", parts)
+        self.assertEqual(parts["reply_to_message_id"][0], b"4")
+        self.assertEqual([c["text"] for c in self.text_calls], [text])
+        self.assertNotIn("reply_to_message_id", self.text_calls[0])
+        self.assertNotIn(text, self.out.getvalue())
+
+    def test_caption_exactly_1024_is_caption(self):
+        v = self.media("c1024.mp4", b"vid")
+        self.write("12.json", {"chat_id": GROUP, "text": "z" * 1024, "media_path": v})
+        relay.drain_outbox_once()
+        self.assertEqual(self.parts(self.uploads[0])["caption"][0], b"z" * 1024)
+        self.assertEqual(self.text_calls, [])
+
+    def test_retry_on_429_does_not_resend_media(self):
+        v = self.media("retry.mp4", b"vid")
+        text = "w" * 1100
+        self.write("13.json", {"chat_id": GROUP, "text": text, "media_path": v})
+        orig = relay.tg
+        errs = [relay.TgError(429, "slow", 1)]
+        def tg(method, params=None, timeout=35):
+            if method == "sendMessage" and errs:
+                raise errs.pop()
+            return orig(method, params, timeout)
+        relay.tg = tg
+        relay.drain_outbox_once()
+        self.assertEqual(len(self.uploads), 1)
+        work = os.path.join(relay.OUTBOX, "13.json.work")
+        with open(work) as f:
+            rec = json.load(f)
+        self.assertTrue(rec["media_sent"])
+        rec["next_attempt"] = 0
+        with open(work, "w") as f:
+            json.dump(rec, f)
+        old = time.time() - 5; os.utime(work, (old, old))
+        relay.drain_outbox_once()
+        self.assertEqual(len(self.uploads), 1)
+        self.assertEqual(self.pending(), [])
+        self.assertEqual([c["text"] for c in self.text_calls], [text])
+
+    def test_upload_network_error_deferred(self):
+        v = self.media("net.mp4", b"vid")
+        self.write("14.json", {"chat_id": GROUP, "media_path": v})
+        self.upload_error = urllib.error.URLError("down")
+        relay.drain_outbox_once()
+        work = os.path.join(relay.OUTBOX, "14.json.work")
+        self.assertTrue(os.path.exists(work))
+        self.assertIn("deferred", self.out.getvalue())
+        self.assertNotIn(FAKE_TOKEN, self.out.getvalue())
+
+    def test_unknown_chat_rejected_for_media(self):
+        v = self.media("u.mp4", b"vid")
+        self.write("15.json", {"chat_id": -424242, "media_path": v})
+        relay.drain_outbox_once()
+        self.assertEqual(self.uploads, [])
+        self.assertEqual(self.failed(), ["15.json"])
+
+    def test_incoming_regular_video_saved_as_document(self):
+        self._p.stop()   # incoming uses the mocked tg/getFile from Base
+        try:
+            self.files = {"vid": b"\x00\x00\x00\x18ftypmp42video"}
+            self.upd(40, {"date": int(time.time()), "video": {"file_id": "vid", "mime_type": "video/mp4", "file_name": "holiday.mp4",
+                                    "file_size": len(self.files["vid"])}, "caption": "look"})
+            self.assertEqual(len(self.forwarded), 1, self.out.getvalue())
+            ev = self.forwarded[0]
+            self.assertEqual((ev["kind"], ev["text"]), ("document", "look"))
+            self.assertTrue(ev["media_path"].endswith("/40/media.mp4"), ev["media_path"])
+            with open(ev["media_path"], "rb") as f:
+                self.assertEqual(f.read(), self.files["vid"])
+            self.assertEqual(ev["file_name"], "holiday.mp4")
+            self.assertNotIn("look", self.out.getvalue())
+            self.assertNotIn("unsupported message", self.out.getvalue())
+        finally:
+            self._p.start()
+
+    def test_member_video_not_downloaded(self):
+        self._p.stop()
+        try:
+            with relay.state() as s:
+                s["roles"][str(MEMBER)] = "member"
+                if MEMBER not in s["allowlist"]:
+                    s["allowlist"].append(MEMBER)
+            self.files = {"vid": b"video-bytes"}
+            self.upd(41, {"video": {"file_id": "vid", "mime_type": "video/mp4", "file_name": "clip.mp4",
+                                    "file_size": 11}, "caption": "watch this"}, user=MEMBER)
+            self.assertFalse(self.forwarded)
+            self.assertFalse(self.llm)
+            self.assertFalse(self.urls)
+            self.assertIn("only open videos from admins", self.text_calls[0]["text"])
+        finally:
+            self._p.start()
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
