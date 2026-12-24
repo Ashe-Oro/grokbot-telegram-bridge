@@ -97,7 +97,11 @@ this file. Never run it as shell code.
 Keep all parent directories trusted and the secrets directory private (0700).
 The loader rejects symlinks in any component, hard links, non-regular files,
 foreign owners and modes other than 0600 or 0400. These checks apply to
-`.env` too. Both files must be UTF-8, at most 65,536 characters each.
+`.env` too. A mode 0644 `.env` blocks even `stop.sh`. Verify ownership and
+use `chmod 600 .env` before running the scripts. Both files must be UTF-8,
+at most 65,536 characters each. Keep both paths outside the upload tree.
+Use a data directory without symlinked parents for the default `uploads/`,
+or choose a separate, symlink-free `GROKBOT_UPLOAD_DIR`.
 All processes under the same Unix user can read them. See [SECURITY.md](../SECURITY.md).
 
 The secrets file accepts only the four names below, once per name, as

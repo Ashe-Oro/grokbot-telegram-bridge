@@ -227,8 +227,10 @@ you omit it, the relay infers the type from the file extension.
 
 - Use an absolute path under `uploads/` in the bridge data directory or under
   `GROKBOT_UPLOAD_DIR`. Copy only intended attachments there. Keep secrets and
-  inbound downloads separate. Empty files, traversal, non-regular files, hard
-  links and symlinks anywhere in the path are rejected.
+  inbound downloads separate. A tree containing the code directory, data
+  directory, `.env` or active secrets path is ineligible for uploads.
+  The relay rejects empty or non-regular files, traversal, multiple hard
+  links and symlinks anywhere in the path.
 - The relay selects `sendPhoto`, `sendVideo`, `sendDocument` or `sendAudio`.
   Photos over 10 MiB go as documents. The relay caps uploads at 50 MiB
   and Telegram downloads at 20 MiB.
@@ -236,8 +238,10 @@ you omit it, the relay infers the type from the file extension.
   Once upload progress is saved, text retries no longer need the file.
   A lost acknowledgment or crash before progress is saved can duplicate
   **either** the file or a text chunk.
-- Use a nonblank string for text-only replies. Omit `media_sent`, `sent_chars`
-  and `next_attempt`. Malformed replies go to `outbox/failed/`.
+- Use a nonblank string for text-only replies and an integer for
+  `reply_to_message_id` if supplied. Omit `media_sent`, `sent_chars` and
+  `next_attempt`. See [outbox recovery](SECURITY.md#outbox-authorization-and-recovery)
+  if rejected entries cannot move to `outbox/failed/`.
 
 Incoming regular videos from admins are stored under `media/<update_id>/`.
 The webhook receives `kind: "document"` and the absolute `media_path`.
@@ -249,9 +253,14 @@ The webhook receives `kind: "document"` and the absolute `media_path`.
    Unmarked legacy jobs and old `.json.work` files go to their respective
    `failed/` directories. Check what Telegram already received before
    resubmitting any unsent parts as fresh JSON.
-2. Remove old secrets-file hooks from `~/.bashrc`. Check file ownership,
-   permissions and [credential syntax](docs/SETUP-GUIDE.md#persist-secrets-across-reboots).
-   Rotate credentials if they were exposed. Run `python3 relay.py --check`
+2. Check `.env` **before using the new scripts, including `stop.sh`**.
+   Mode 0644 blocks them. Verify ownership and use `chmod 600 .env` on a
+   trusted regular file. Use paths without symlinks for credentials and
+   uploads, including parents such as the data directory for default uploads.
+   Remove old secrets-file hooks from `~/.bashrc`, check
+   [credential syntax](docs/SETUP-GUIDE.md#persist-secrets-across-reboots)
+   and rotate exposed credentials. If set, `GROKBOT_UPLOAD_TIMEOUT` must be
+   a positive integer in seconds (default 300). Run `python3 relay.py --check`
    and restart with `./start.sh`.
 3. Update routine prompts to stage outgoing files in the new directory.
    Keep `outbox-work/` relay-only and clean up staged uploads yourself.

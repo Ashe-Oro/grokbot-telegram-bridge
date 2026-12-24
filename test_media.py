@@ -194,6 +194,7 @@ class TestRoles(Base):
         self.assertFalse(self.forwarded)
         self.assertFalse(self.llm)
         self.assertFalse(relay.TYPING)
+        self.assertIn("role changed", self.sends()[0]["text"])
 
     def test_removal_during_media_drops_message(self):
         def prepare(upd, msg, media, event):
@@ -206,6 +207,7 @@ class TestRoles(Base):
         self.assertFalse(self.forwarded)
         self.assertFalse(self.llm)
         self.assertFalse(relay.TYPING)
+        self.assertFalse(self.sends())
 
     def test_command_actor_checked_in_transaction(self):
         with relay.state() as s:
@@ -245,6 +247,18 @@ class TestRoles(Base):
         self.assertIn("role=member path=member-llm", log); self.assertIn("status=ok", log)
         self.assertNotIn("rm -rf", log); self.assertNotIn("Hi from the chat model", log)
         self.assertFalse(relay.TYPING)
+
+    def test_promotion_during_member_request_withholds_model_reply(self):
+        self.add_member()
+        def promote(*args):
+            relay.set_role(MEMBER, "admin")
+            return "model response", "ok"
+        with patch.object(relay, "member_reply_text", side_effect=promote):
+            self.upd(45, {"text": "hi"}, user=MEMBER)
+        self.assertFalse(self.forwarded or relay.TYPING)
+        self.assertEqual(len(self.sends()), 1)
+        self.assertIn("role changed", self.sends()[0]["text"])
+        self.assertNotIn("model response", self.sends()[0]["text"])
 
     def test_member_group_mention_and_context(self):
         self.add_member()
@@ -789,6 +803,7 @@ class TestIncoming(Base):
         self.assertFalse(self.forwarded)
         self.assertFalse(self.llm)
         self.assertFalse(os.path.exists(os.path.join(relay.HOME, "incoming", "805.json")))
+        self.assertIn("role changed", self.sends()[-1]["text"])
 
     def test_demotion_between_webhook_attempts(self):
         def demote(*args, **kwargs):
@@ -801,6 +816,10 @@ class TestIncoming(Base):
             self.upd(809, {"text": "private"})
         self.assertEqual(post.call_count, 1)
         self.assertFalse(self.llm)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "incoming", "809.json")))
+        self.assertEqual(len(self.sends()), 1)
+        self.assertIn("role changed", self.sends()[0]["text"])
+        self.assertNotIn("private", self.sends()[0]["text"])
 
     def test_demoted_video_retry_discards_caption(self):
         self.files = {"v": b"video"}
@@ -830,6 +849,30 @@ class TestIncoming(Base):
         self.assertFalse(self.llm or self.forwarded)
         self.assertTrue(os.path.exists(os.path.join(directory, "failed", "813.json")))
         self.assertEqual(os.listdir(directory), ["failed"])
+        self.assertEqual([msg["chat_id"] for msg in self.sends()], [OWNER, MEMBER])
+        for msg in self.sends():
+            self.assertIn("role changed", msg["text"])
+            self.assertNotIn("private", msg["text"])
+            self.assertEqual(msg["reply_to_message_id"], 7)
+
+    def test_role_change_no_group_notice_or_group_authorization(self):
+        relay.seed_allowlist("", str(MEMBER))
+        group = {"id": -5, "type": "group"}
+        msg = {"from": {"id": MEMBER}, "chat": group, "text": MENTION,
+               "entities": [{"type": "mention", "offset": 0, "length": len(MENTION)}]}
+        self.bot._handle({"update_id": 814, "message": msg}, "member")
+        self.assertFalse(relay.outbox_chat_allowed(group["id"]))
+        self.assertFalse(self.sends() or self.llm or self.forwarded)
+
+    def test_notice_failure_does_not_requeue_or_reroute(self):
+        relay.seed_allowlist(str(MEMBER), "")
+        event = {"update_id": 815, "chat_id": MEMBER, "user_id": MEMBER}
+        with patch.object(relay, "send_text", side_effect=relay.TgError(403, "blocked")) as send:
+            relay.queue_admin_event(event)
+            relay.drain_incoming_once()
+            send.assert_called_once()
+        self.assertFalse(self.llm or self.forwarded)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "incoming", "815.json")))
 
     def test_queued_failure_can_advance_offset(self):
         update = {"update_id": 804, "message": {"message_id": 7, "from": {"id": OWNER},

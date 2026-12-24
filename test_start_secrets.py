@@ -259,6 +259,40 @@ with patch.object(relay, "load_dotenv"), patch.object(relay, "tg", return_value=
         self.assert_no_sentinels(proc)
         self.assertFalse((root / "relay.pid").exists())
 
+    def test_stop_refuses_unsafe_dotenv_before_pid_handling(self):
+        root = self.secrets.parent
+        for name in ("stop.sh", "pidutil.sh", "bridge_config.py"):
+            shutil.copy(ROOT / name, root / name)
+        dotenv = root / ".env"
+        dotenv.write_text("GROKBOT_PAIRING_ONLY=1\n")
+        dotenv.chmod(0o644)
+        pid = root / "relay.pid"
+        pid.write_text("placeholder\n")
+        proc = subprocess.run(["bash", "stop.sh"], cwd=root, capture_output=True, text=True,
+                              env={"PATH": os.environ["PATH"]})
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Unsafe .env", proc.stderr)
+        self.assertIn("chmod 600", proc.stderr)
+        self.assertTrue(pid.exists())
+        self.assertFalse((root / "relay.start.lock").exists())
+
+    def test_invalid_upload_timeout_stops_startup_and_check(self):
+        import relay
+        with patch.dict(os.environ, clear=True, GROKBOT_SECRETS_FILE=str(self.secrets)), \
+             patch.object(bridge_config, "DOTENV_PATH", str(self.secrets.parent / ".env")), \
+             patch.object(relay, "secure_runtime") as setup, patch.object(relay, "tg") as tg:
+            for args in (["relay.py"], ["relay.py", "--check"]):
+                for value in ("300s", "2.5", "0", "-1", "9" * 100):
+                    Path(bridge_config.DOTENV_PATH).write_text(f"GROKBOT_UPLOAD_TIMEOUT={value}\n")
+                    Path(bridge_config.DOTENV_PATH).chmod(0o600)
+                    os.environ.pop("GROKBOT_UPLOAD_TIMEOUT", None)
+                    with self.subTest(args=args, value=value), patch.object(sys, "argv", args):
+                        with self.assertRaisesRegex(SystemExit, "GROKBOT_UPLOAD_TIMEOUT") as error:
+                            relay.main()
+                        self.assertNotIn(value, str(error.exception))
+            setup.assert_not_called()
+            tg.assert_not_called()
+
     def test_missing_file_is_ok(self):
         missing = Path(self.tmp.name) / "missing.env"
         proc = run_block(str(missing), 0o600)

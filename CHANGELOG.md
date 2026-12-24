@@ -7,19 +7,29 @@ Security changes for [existing installations](README.md#upgrading)
 - Stage media in `uploads/` or a dedicated `GROKBOT_UPLOAD_DIR`. Both text and
   media require approved users, groups addressed by current admins, or explicit
   `GROKBOT_OUTBOX_CHATS`. The relay checks the entire attachment path and
-  actual upload size. Multipart uploads reuse the file buffer, preserve Unicode
-  alphanumerics and support `GROKBOT_UPLOAD_TIMEOUT`.
+  actual upload size. It rejects upload trees containing either credential
+  path. Multipart uploads reuse the file buffer and preserve Unicode
+  alphanumerics. Startup and `--check` reject invalid `GROKBOT_UPLOAD_TIMEOUT`
+  values. Use a positive integer in seconds (default 300).
 - Retry records now live in private `outbox-work/`. Exclusive temporary files
   protect writes. Producer progress, invalid Unicode and null text-only replies
   are rejected. Saved upload progress allows text retries after attachment
   deletion. Lost acknowledgments can still duplicate a file or text.
+  The relay recreates missing `outbox/failed/`, limits repeated move warnings
+  and can isolate rejected private work in `outbox-work/failed/`.
 - Filter unaddressed groups before queuing. Bind jobs to their admission role.
-  Drop revoked webhook events. Review legacy jobs without roles and old
+  Drop revoked webhook events. On role changes, attempt a notice for
+  still-approved DM senders. Review legacy jobs without roles and old
   `.json.work` files in the corresponding `failed/` directories.
 - Generate collision-checked 16-digit hexadecimal codes. Verify admin pairing
   with `--user-id`. Limit saved video extensions to supported types.
 - Startup and `--check` parse private credentials as data. Fix ownership and
   modes on both config files and remove old secrets-file shell hooks.
+- **Upgrade warning.** A mode 0644 `.env` blocks `start.sh`, `supervise.sh`,
+  `ensure.sh`, **`stop.sh`** and `approve.py`. Verify ownership and set mode
+  0600 or 0400 before using them. Symlinks in credential paths can block
+  startup. Symlinks in upload paths, including parents of the default
+  `uploads/` directory, prevent attachments from being sent.
 
 ## 2026-12-24
 

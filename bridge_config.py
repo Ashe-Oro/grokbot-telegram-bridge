@@ -5,6 +5,7 @@ import shlex
 import stat
 
 DEFAULT_SECRETS = "/workspace/.secrets/grokbot-telegram.env"
+DOTENV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 CREDENTIALS = ("TELEGRAM_BOT_TOKEN", "GROKBOT_WEBHOOK_URL", "GROKBOT_WEBHOOK_KEY",
                "GROKBOT_MEMBER_LLM_API_KEY")
 
@@ -50,8 +51,7 @@ def _lines(path, label):
 
 
 def load_dotenv(path=None):
-    path = path or os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
-    for line in _lines(path, ".env"):
+    for line in _lines(path or DOTENV_PATH, ".env"):
         line = line.strip().removeprefix("export ")
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -62,10 +62,13 @@ def load_dotenv(path=None):
             os.environ[k] = v
 
 
+def secrets_path():
+    return os.environ.get("GROKBOT_SECRETS_FILE") or DEFAULT_SECRETS
+
+
 def load_secrets():
-    path = os.environ.get("GROKBOT_SECRETS_FILE") or DEFAULT_SECRETS
     values = {}
-    for line in _lines(path, "secrets file"):
+    for line in _lines(secrets_path(), "secrets file"):
         line = line.strip()
         if not line or line.startswith("#"):
             continue

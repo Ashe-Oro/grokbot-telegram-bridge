@@ -68,8 +68,8 @@ sequenceDiagram
   reply attaches a staged file. Only the reply record is deleted. That is why the bridge and the bot must
   share a filesystem (see [Limitations](#limitations)).
 - **Typing:** as soon as a message is accepted, the relay starts Telegram's "typing..."
-  indicator and refreshes it every 4 seconds until the outbox reply is sent or moved to
-  `outbox/failed/`, forwarding fails, or `GROKBOT_TYPING_MAX` seconds have passed
+  indicator and refreshes it every 4 seconds until the outbox reply is sent or
+  rejected, forwarding fails, or `GROKBOT_TYPING_MAX` seconds have passed
   (default 180).
 
 ## Quickstart
@@ -149,9 +149,13 @@ win over it. See [.env.example](../.env.example) for the full list:
 Both `--check` and the relay read saved credentials after the environment and
 `.env`. Nonempty earlier values win. The loader rejects insecure files.
 Use regular files owned by the relay user, mode 0600 or 0400, without symlinks
-or hard links. Never source these files. For syntax, safe rotation and reboot
+or hard links. An unsafe `.env` also blocks `stop.sh`. Never source these
+files. For syntax, safe rotation and reboot
 persistence see [the walkthrough](SETUP-GUIDE.md#persist-secrets-across-reboots).
 See [upgrade steps](../README.md#upgrading) before updating an existing installation.
+
+Both startup and `--check` validate the upload timeout before contacting
+Telegram. Use whole seconds without a suffix, for example `300`.
 
 ### 4. (Optional) Voice notes
 
@@ -258,14 +262,17 @@ never reach the webhook), and for media `media_mime`,
    to a new exclusive temporary file inside the outbox. To attach a file, set
    `media_path` to its absolute path under the dedicated upload directory.
    Optionally set `media_type` to `photo`, `video`, `audio` or `document`.
-   Use a nonblank string for text-only replies. With media, absent or null text
+   Use an integer for the optional reply reference and a nonblank string
+   for text-only replies. With media, absent or null text
    means no caption. Never supply `sent_chars`, `media_sent` or `next_attempt`.
 2. Close and rename the file to `<reply_file>` (`outbox/<update_id>.json`).
 
 The relay creates the default `uploads/` privately. Pre-create a custom
-`GROKBOT_UPLOAD_DIR` and secure its parents. Keep only intended attachments
-there. Stage a copy if sending an incoming file. Keep it until delivery and
-remove it yourself. The relay rejects traversal, symlinks in any component,
+`GROKBOT_UPLOAD_DIR` and secure its parents. The relay rejects upload trees
+containing the code directory, data directory, `.env` or the active secrets
+path. Keep only intended attachments there. Stage a copy if sending an
+incoming file. Keep it until delivery and remove it yourself.
+The relay rejects traversal, symlinks in any component,
 multiple hard links, empty or non-regular files and uploads over 50 MiB.
 Photos over 10 MiB go as documents. Text over 1024 characters follows media
 as separate messages, split at 4096 characters as for text-only replies.
@@ -273,7 +280,10 @@ as separate messages, split at 4096 characters as for text-only replies.
 The relay waits for files at least half a second old, validates UTF-8 JSON
 (up to 1 MiB), snapshots accepted replies into private `outbox-work/` and
 removes the submission. Malformed replies, unsafe files and permanent Telegram
-errors go to `outbox/failed/`. On 429, 5xx or network failure it retries after
+errors go to `outbox/failed/`. If the directory disappears the relay recreates
+it. If a move fails, check `outbox-work/failed/` for rejected private work and
+repair the public directory. Unmoved entries remain in place.
+On 429, 5xx or network failure the relay retries after
 `retry_after` or five seconds. After saved upload progress, it can finish text
 without the attachment. A lost acknowledgment or a crash before saved progress
 can duplicate media or text. Review old `.json.work` files in `outbox/failed/`
@@ -427,8 +437,10 @@ three attempts each) or a failed batch past 24 hours, the event moves to
 `incoming/failed/` and the relay attempts a final notice. The live queue is limited
 to 1000 events; a full incoming queue leaves work in jobs/ for retry. Pairing-only pauses webhook
 delivery. Jobs with a changed role and webhook events from former admins are
-discarded when detected. Resubmit under the new role. Legacy jobs without an
-admission role go to `jobs/failed/`.
+discarded when detected. The relay tries to notify still-approved DM senders
+in the original chat. Check for prior delivery and use `/whoami` to check
+the current role before deciding whether to resend. Legacy jobs without an admission
+role go to `jobs/failed/`.
 
 `GROKBOT_ADMIN_WORKERS` and `GROKBOT_MEMBER_JOBS` default to 2 each; up to 1000
 pending jobs wait on disk. `GROKBOT_VISION_MAX_BYTES` defaults to 4 MiB, with a

@@ -10,6 +10,7 @@ Credential files are read as private data by bridge_config.
 """
 import base64, collections, errno, fcntl, http.client, json, math, os, re, secrets, select, shutil, stat, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 from contextlib import contextmanager
+import bridge_config
 from bridge_config import load_dotenv, load_secrets, open_nofollow
 
 os.umask(0o077)                    # also covers library use and approve.py
@@ -312,12 +313,26 @@ class OutboxReject(Exception):
 def upload_dir():
     return os.environ.get("GROKBOT_UPLOAD_DIR") or os.path.join(HOME, "uploads")
 
+def upload_timeout():
+    raw = os.environ.get("GROKBOT_UPLOAD_TIMEOUT") or "300"
+    try:
+        seconds = int(raw)
+        if 1 <= seconds <= threading.TIMEOUT_MAX:
+            return seconds
+    except ValueError:
+        pass
+    raise OutboxReject("GROKBOT_UPLOAD_TIMEOUT must be a positive integer within the platform timeout range")
+
 @contextmanager
 def open_attachment(path):
     root = upload_dir().rstrip("/")
+    # Compare whole components. A trusted data path may itself have a linked
+    # parent. Credential paths cannot use links and need not exist yet.
+    protected = (HOME, CODE_DIR, os.path.realpath(HOME), os.path.realpath(CODE_DIR),
+                 bridge_config.DOTENV_PATH, os.path.abspath(bridge_config.secrets_path()))
     if (not isinstance(path, str) or not root or not os.path.isabs(root) or root.startswith("//")
             or not path.startswith(root + "/") or ".." in path.split("/")
-            or any(os.path.commonpath((root, d)) == os.path.normpath(root) for d in (HOME, CODE_DIR))):
+            or any(os.path.commonpath((root, p)) == os.path.normpath(root) for p in protected)):
         raise OutboxReject("media_path must be under the dedicated upload directory")
     try:
         path.encode("utf-8")
@@ -407,6 +422,7 @@ def tg_upload(method, params, file_field, filename, data, timeout=300):
     return rbody["result"]
 
 def send_media(chat_id, media, caption, reply_to=None):
+    timeout = upload_timeout()
     data = read_media_bytes(media)
     media["size"] = len(data)
     if media["type"] == "photo" and len(data) > MAX_PHOTO_UPLOAD:
@@ -418,8 +434,7 @@ def send_media(chat_id, media, caption, reply_to=None):
         p["allow_sending_without_reply"] = "true"
     if media["type"] == "video":
         p["supports_streaming"] = "true"
-    result = tg_upload(method, p, field, media["name"], data,
-                       timeout=env_limit("GROKBOT_UPLOAD_TIMEOUT", 300))
+    result = tg_upload(method, p, field, media["name"], data, timeout=timeout)
     return result.get("message_id") if isinstance(result, dict) else None
 
 def outbox_chat_allowed(chat_id):
@@ -667,20 +682,33 @@ def incoming_notice(event, text):
     except Exception as e:
         log(f"incoming notice failed update_id={event['update_id']}: {type(e).__name__}")
 
+def role_change_notice(update_id, chat_id, uid, mid, current_role):
+    # Never announce role changes to a group or contact a removed account.
+    if current_role in ROLES and chat_id == uid and uid > 0:
+        incoming_notice({"update_id": update_id, "chat_id": chat_id, "message_id": mid},
+                        "Your role changed, so I stopped processing this message. "
+                        "Check for prior delivery and use /whoami before deciding whether to resend.")
+
 def deliver_incoming(path, record):
     event = record["event"]
     if pairing_only():
         return False
     with state(write=False) as s:
         role = role_of(s, event["user_id"])
+    if role == "admin":
+        if forward(event):
+            os.unlink(path)
+            return True
+        # Authorization may have changed between HTTP attempts. Don't promise a retry.
+        with state(write=False) as s:
+            role = role_of(s, event["user_id"])
     if role != "admin":
         log(f"incoming authorization revoked update_id={event['update_id']}; removed")
         _rm(path)
         typing_stop(f"{event['update_id']}.json")
+        role_change_notice(event["update_id"], event["chat_id"], event["user_id"],
+                           event.get("message_id"), role)
         return False
-    if forward(event):
-        os.unlink(path)
-        return True
     record["attempts"] += 1
     typing_stop(f"{event['update_id']}.json")
     if record["attempts"] >= INCOMING_ATTEMPTS or time.time() - record["created"] > 86400:
@@ -823,17 +851,23 @@ def member_reply_text(chat_id, first_name, text, image_path=None):
     return reply, "ok"
 
 def _member_job(upd_id, chat_id, mid, first_name, text, image_path, name, uid=None):
+    def still_member():
+        if uid is None:
+            return True
+        with state(write=False) as s:
+            current = role_of(s, uid)
+        if current == "member":
+            return True
+        role_change_notice(upd_id, chat_id, uid, mid, current)
+        return False
+
     t0 = time.time()
     try:
-        if uid is not None:
-            with state(write=False) as s:
-                if role_of(s, uid) != "member":
-                    return
+        if not still_member():
+            return
         reply, status = member_reply_text(chat_id, first_name, text, image_path)
-        if uid is not None:
-            with state(write=False) as s:
-                if role_of(s, uid) != "member":
-                    return
+        if not still_member():
+            return
         try:
             send_text(chat_id, reply, mid)
         except TgError as e:
@@ -1039,13 +1073,15 @@ class Bot:
             return
         with state() as s:
             role = role_of(s, uid)
-            if role != admitted_role:
-                log(f"authorization changed update_id={upd['update_id']}; discarded")
-                return
-            if role == "admin" and ctype in ("group", "supergroup"):
+            if role == admitted_role == "admin" and ctype in ("group", "supergroup"):
                 groups = s["admin_groups"].setdefault(str(uid), [])
                 if chat["id"] not in groups:
                     groups.append(chat["id"])
+        if role != admitted_role:
+            log(f"authorization changed update_id={upd['update_id']}; discarded")
+            if admitted_role is not None:
+                role_change_notice(upd["update_id"], chat["id"], uid, msg.get("message_id"), role)
+            return
         allowed = role is not None
         kind = media["kind"] if media else "text"
         log(f"update_id={upd['update_id']} user_id={uid} chat_type={ctype} kind={kind} allowed={allowed} role={role}")
@@ -1111,6 +1147,7 @@ class Bot:
             current = role_of(s, uid)
         if current != "admin":
             typing_stop(name)
+            role_change_notice(upd["update_id"], chat["id"], uid, mid, current)
             return
         log(f"update_id={upd['update_id']} role=admin path=webhook")
         if webhook_config() is None:
@@ -1148,6 +1185,7 @@ class Bot:
             current = role_of(s, user["id"])
         if current != "member":
             typing_stop(name)
+            role_change_notice(uidd, chat["id"], user["id"], mid, current)
             return
         run_member_job(uidd, chat["id"], mid, user.get("first_name"), text, image_path, name, user["id"])
 
@@ -1260,18 +1298,39 @@ OUTBOX_MAX_BYTES = 1024 * 1024
 def outbox_work_dir():
     return os.path.join(HOME, "outbox-work")
 
-def fail_outbox(path, name, reason):
-    typing_stop(name)
+def move_rejected(path, name, destination):
     try:
-        directory = os.open(FAILED, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+        os.mkdir(destination, 0o700)
+    except FileExistsError:
+        pass
+    directory = os.open(destination, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    try:
+        os.replace(path, name, dst_dir_fd=directory)
+    finally:
+        os.close(directory)
+
+_next_failed_warning = 0
+
+def fail_outbox(path, name, reason):
+    global _next_failed_warning
+    typing_stop(name)
+    destinations = [FAILED]
+    # Keep terminal failures out of the send queue even if a producer has
+    # replaced failed/. Only relay-owned work can enter the private fallback.
+    if os.path.dirname(path) == outbox_work_dir():
+        destinations.append(os.path.join(outbox_work_dir(), "failed"))
+    for destination in destinations:
         try:
-            os.replace(path, name, dst_dir_fd=directory)
-        finally:
-            os.close(directory)
-    except OSError:
-        log(f"outbox rejected {name}: {reason}; could not move to failed/")
-    else:
-        log(f"outbox rejected {name}: {reason}; moved to failed/")
+            move_rejected(path, name, destination)
+        except OSError:
+            continue
+        log(f"outbox rejected {name!a}: {reason}; moved to {os.path.relpath(destination, HOME)}/")
+        return
+    # Retain the entry. Bound the warning rate across all rejected names.
+    now = time.monotonic()
+    if now >= _next_failed_warning:
+        _next_failed_warning = now + 60
+        log(f"outbox rejected {name!a}: {reason}; could not move to failed/")
 
 def drain_outbox_once():
     directory = outbox_work_dir()
@@ -1436,6 +1495,10 @@ def main():
     os.umask(0o077)
     load_dotenv()
     load_secrets()
+    try:
+        upload_timeout()
+    except OutboxReject as e:
+        sys.exit(str(e))
     configure_paths()
     tok = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
     if tok:

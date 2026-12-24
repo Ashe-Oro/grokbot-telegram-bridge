@@ -81,6 +81,19 @@ class TestOutboxMedia(Base):
         self.assertIn("sent reply 1.json", self.out.getvalue())
         self.assertNotIn("media=", self.out.getvalue())
 
+    def test_text_reply_reference_only_on_first_chunk(self):
+        for n, bad in enumerate(({"text": 3}, {"text": "hi", "reply_to_message_id": "3"},
+                                 {"text": "hi", "reply_to_message_id": True})):
+            self.write(f"{n}.json", {"chat_id": OWNER, **bad})
+        self.write("3.json", {"chat_id": OWNER, "text": "a" * 4097, "reply_to_message_id": 3})
+        relay.drain_outbox_once()
+        self.assertEqual(self.failed(), ["0.json", "1.json", "2.json"])
+        self.assertEqual(self.text_calls, [
+            {"chat_id": OWNER, "text": "a" * 4096, "reply_to_message_id": 3,
+             "allow_sending_without_reply": True},
+            {"chat_id": OWNER, "text": "a"}])
+        self.assertFalse(self.uploads)
+
     def test_video_calls_sendvideo_with_bytes(self):
         data = b"\x00\x00\x00\x18ftypmp42" + os.urandom(2000)
         v = self.media("clip.mp4", data)
@@ -178,6 +191,82 @@ class TestOutboxMedia(Base):
             with self.assertRaises(relay.OutboxReject):
                 relay.outbox_media({"media_path": other})
         self.assertFalse(self.uploads)
+
+    def test_upload_tree_cannot_include_credentials(self):
+        root = relay.upload_dir()
+        other = self.media("other", b"example")
+        staged = relay.outbox_media({"media_path": other})
+        os.mkdir(os.path.join(root, "config"))
+        path = self.media("config/example.env", b"example")
+        with patch.dict(os.environ, GROKBOT_SECRETS_FILE=""):
+            for settings in (patch.object(relay.bridge_config, "DEFAULT_SECRETS", path),
+                             patch.object(relay.bridge_config, "DOTENV_PATH", path),
+                             patch.dict(os.environ, GROKBOT_SECRETS_FILE=root + "/./config//example.env")):
+                with settings, patch.object(relay, "open_nofollow") as opener:
+                    with self.assertRaises(relay.OutboxReject):
+                        relay.outbox_media({"media_path": path})
+                    with self.assertRaises(relay.OutboxReject):
+                        relay.read_media_bytes(staged)
+                    opener.assert_not_called()
+        with patch.dict(os.environ, GROKBOT_SECRETS_FILE=root + "-other/example.env"):
+            self.assertEqual(relay.read_media_bytes(staged), b"example")
+
+    def test_real_data_directory_protected_through_parent_alias(self):
+        root = relay.upload_dir()
+        alias = os.path.join(self.tmp, "alias")
+        os.symlink(root, alias)
+        os.mkdir(os.path.join(root, "data"))
+        path = self.media("data/state.json", b"example")
+        with patch.object(relay, "HOME", os.path.join(alias, "data")), \
+             patch.dict(os.environ, GROKBOT_UPLOAD_DIR=root):
+            with self.assertRaises(relay.OutboxReject):
+                relay.outbox_media({"media_path": path})
+
+    def test_invalid_timeout_does_not_stall_direct_drain(self):
+        self.assertEqual(relay.upload_timeout(), 300)
+        self.write("1.json", {"chat_id": OWNER, "media_path": self.media("clip", b"x")})
+        self.write("2.json", {"chat_id": OWNER, "text": "ok"})
+        with patch.dict(os.environ, GROKBOT_UPLOAD_TIMEOUT="300s"):
+            relay.drain_outbox_once()
+        self.assertEqual(self.failed(), ["1.json"])
+        self.assertFalse(self.pending() or self.uploads)
+        self.assertEqual([p["text"] for p in self.text_calls], ["ok"])
+        self.assertIn("GROKBOT_UPLOAD_TIMEOUT", self.out.getvalue())
+
+    def test_missing_failed_directory_recreated(self):
+        os.rmdir(relay.FAILED)
+        self.write("bad.json", {"chat_id": OWNER, "text": None})
+        relay.drain_outbox_once()
+        self.assertEqual(self.failed(), ["bad.json"])
+        self.assertEqual(os.stat(relay.FAILED).st_mode & 0o777, 0o700)
+
+    def test_failed_symlink_retains_input_and_limits_warnings(self):
+        os.rmdir(relay.FAILED)
+        os.symlink(relay.MEDIA, relay.FAILED)
+        self.write("1.json", {"chat_id": OWNER, "text": None})
+        self.write("2.json", {"chat_id": OWNER, "text": "ok"})
+        with patch.object(relay, "_next_failed_warning", 0), \
+             patch.object(time, "monotonic", side_effect=[1, 2, 61]):
+            for _ in range(3):
+                relay.drain_outbox_once()
+        self.assertEqual(self.out.getvalue().count("could not move"), 2)
+        self.assertEqual(os.listdir(relay.MEDIA), [])
+        self.assertEqual(self.pending(), ["1.json"])
+        self.assertEqual([p["text"] for p in self.text_calls], ["ok"])
+        os.unlink(relay.FAILED)
+        relay.drain_outbox_once()
+        self.assertEqual(self.failed(), ["1.json"])
+
+    def test_private_failure_fallback_prevents_resend(self):
+        os.rmdir(relay.FAILED)
+        os.symlink(relay.MEDIA, relay.FAILED)
+        self.write("1.json", {"chat_id": OWNER, "text": "invalid"})
+        with patch.object(relay, "send_text", side_effect=relay.TgError(400, "bad")) as send:
+            relay.drain_outbox_once()
+            relay.drain_outbox_once()
+            send.assert_called_once()
+        self.assertFalse(self.pending() or os.listdir(relay.MEDIA))
+        self.assertEqual(os.listdir(os.path.join(relay.outbox_work_dir(), "failed")), ["1.json"])
 
     def test_recheck_photo_size_on_read(self):
         p = self.media("image.png", b"x")

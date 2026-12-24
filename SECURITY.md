@@ -171,7 +171,9 @@ you prefer to limit delivery at Telegram, subject to Telegram's rules.
 - Use trusted parent directories and a private secrets directory (0700).
   Both files must be single-link regular files owned by the effective user
   with mode 0600 or 0400. The loader checks the opened descriptor and refuses
-  symlinks in any component. Missing files are optional. Keep credentials
+  symlinks in any component. Missing files are optional. An unsafe `.env`
+  also blocks the management scripts, including `stop.sh`, before they
+  act on the PID file. Check ownership and permissions first. Keep credentials
   outside the upload tree and version control. See the [persistence guide](docs/SETUP-GUIDE.md#persist-secrets-across-reboots).
 - The relay logger replaces configured token and key strings and matching
   Telegram bot URL tokens. Normal event logs record metadata and status
@@ -226,9 +228,13 @@ the job. Legacy jobs with no recorded role move to `jobs/failed/` for review.
 
 Prepared admin events are persisted in `incoming/<update_id>.json` before
 delivery. The relay checks admin status on dequeue and before each HTTP
-attempt. Revoked events are discarded on dequeue and never switch to the
-member model. Resubmit under the new role. These checks cannot recall
-in-flight requests or detect a temporary role change between checks.
+attempt and again after a failed batch. Revoked events are discarded and
+never switch to the member model. On a detected role change the relay
+attempts a notice only in the sender's original private chat, if still
+approved. It does not announce role changes to groups or contact removed
+users. A failed notice does not requeue the work. These checks cannot recall
+in-flight requests or detect a temporary role change between checks. Check
+prior delivery and the new role's provider before deciding whether to resend.
 Pairing-only mode disables webhook delivery. Member chat and the outbox
 can still operate.
 
@@ -248,7 +254,10 @@ holds up to 1000 events. A full queue leaves jobs pending for retry.
   allowed chat, independently of the inbound request. Restrict writers.
 - Stage attachments in `uploads/` under the data directory or pre-create
   a dedicated absolute `GROKBOT_UPLOAD_DIR`. Only place files intended for
-  sending there. Never include credentials, private mounts or runtime state.
+  sending there. The relay refuses the whole upload tree if it contains
+  the code or data directory, `.env` or the configured or default secrets
+  path in use, even if the credential file is absent. Never include other
+  credentials, private mounts or runtime state.
   The relay does not clean up staged files or verify their content or origin.
   A writer can replace files before delivery. Same-UID processes can copy
   private files there directly.
@@ -259,11 +268,17 @@ holds up to 1000 events. A full queue leaves jobs pending for retry.
   grow before reading. Multipart names retain Unicode letters and digits,
   periods, underscores and hyphens. Other characters become underscores.
 - Submit UTF-8 JSON up to 1 MiB using exclusive temporary files and rename.
-  Text-only replies require nonblank text. The relay rejects malformed Unicode,
+  Text-only replies require a nonblank string. A non-null `reply_to_message_id`
+  must be an integer. The relay rejects malformed Unicode,
   symlinks, multiple links, non-regular inputs and producer-supplied progress.
   After a half-second age check it snapshots accepted entries on private
   inodes in `outbox-work/`, under a drain lock. Keep this directory relay-only.
   Old public `.json.work` files and rejected submissions go to `outbox/failed/`.
+  The relay recreates a missing `failed/` and refuses a symlink in its place.
+  If the move fails, only private work can fall back to `outbox-work/failed/`.
+  Entries that cannot be moved remain in place and can be processed again.
+  The relay logs at most one move warning per minute across all names.
+  Repair the directory and check both failure locations before resubmitting.
 - Only private recovery records may contain boolean `media_sent`, integer
   `sent_chars` and numeric `next_attempt`. Progress writes use exclusive
   random temporary files and atomic replacement. After acknowledged upload
@@ -273,7 +288,9 @@ holds up to 1000 events. A full queue leaves jobs pending for retry.
 - Uploads keep one bounded file buffer and pass multipart sections to the
   HTTP client separately. The drain is serial and holds the lock during I/O.
   A slow upload delays other replies. `GROKBOT_UPLOAD_TIMEOUT` sets the
-  socket timeout (default 300 seconds), not an overall delivery deadline.
+  socket timeout (default 300 seconds). Startup and `--check` require a
+  positive integer within the platform timeout range when set. There is no
+  overall delivery deadline.
 
 ## Resource bounds and remaining gaps
 
