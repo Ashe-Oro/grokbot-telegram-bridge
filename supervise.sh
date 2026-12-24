@@ -2,9 +2,8 @@
 # Keeps relay.py running: restarts it a few seconds after any crash or exit.
 umask 077
 cd "$(dirname "$0")"
-if [ -z "${GROKBOT_DATA_DIR:-}" ] && [ -f .env ]; then
-  GROKBOT_DATA_DIR="$(sed -n 's/^\(export \)\{0,1\}GROKBOT_DATA_DIR=//p' .env | tail -n1 | tr -d "\"'")"
-fi
+. ./pidutil.sh
+relay_load_settings || exit 1
 DATA_DIR="${GROKBOT_DATA_DIR:-$(pwd)}"
 mkdir -p "$DATA_DIR"
 chmod 700 "$DATA_DIR" || exit 1

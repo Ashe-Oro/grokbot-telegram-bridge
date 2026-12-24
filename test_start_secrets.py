@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Offline tests for start.sh secrets-file loading. No network, no real secrets."""
 import os
+import sys
+from unittest.mock import patch
+import bridge_config
 import subprocess
 import signal
 import shutil
@@ -20,19 +23,6 @@ LLM_KEY = "unit-test-member-key-ccc"
 FRESH_TOKEN = "unit-test-token-fresh-zzz"
 FRESH_KEY = "unit-test-webhook-key-fresh-yyy"
 SENTINELS = (TOKEN, URL, KEY, LLM_KEY, FRESH_TOKEN, FRESH_KEY)
-
-
-def secrets_block():
-    text = START_SH.read_text()
-    start = text.find(
-        'SECRETS_FILE="${GROKBOT_SECRETS_FILE:-/workspace/.secrets/grokbot-telegram.env}"'
-    )
-    if start < 0:
-        raise AssertionError("start.sh is missing the GROKBOT_SECRETS_FILE default")
-    end = text.find('PID="$DATA_DIR/relay.pid"', start)
-    if end < 0:
-        raise AssertionError("start.sh secrets-file block is not followed by the pid setup")
-    return text[start:end]
 
 
 def write_secrets(path: Path) -> None:
@@ -78,27 +68,18 @@ def run_block(secrets_path, mode, extra_env=None):
     env["EXPECTED_LLM"] = LLM_KEY
     if extra_env:
         env.update(extra_env)
-    script = (
-        "set -eu\n"
-        "umask 077\n"
-        + secrets_block()
-        + """
-# Print only presence flags and a marker, never values.
-if [ -n "${TELEGRAM_BOT_TOKEN:-}" ]; then echo token_set=yes; else echo token_set=no; fi
-if [ -n "${GROKBOT_WEBHOOK_URL:-}" ]; then echo url_set=yes; else echo url_set=no; fi
-if [ -n "${GROKBOT_WEBHOOK_KEY:-}" ]; then echo key_set=yes; else echo key_set=no; fi
-if [ -n "${GROKBOT_MEMBER_LLM_API_KEY:-}" ]; then echo llm_set=yes; else echo llm_set=no; fi
-# Compare without printing the value.
-if [ "${TELEGRAM_BOT_TOKEN:-}" = "$EXPECTED_TOKEN" ]; then echo token_match=yes; else echo token_match=no; fi
-if [ "${GROKBOT_WEBHOOK_KEY:-}" = "$EXPECTED_KEY" ]; then echo key_match=yes; else echo key_match=no; fi
-if [ "${GROKBOT_MEMBER_LLM_API_KEY:-}" = "$EXPECTED_LLM" ]; then echo llm_match=yes; else echo llm_match=no; fi
-echo LOAD_DONE
+    script = """
+import os, bridge_config
+bridge_config.load_secrets()
+for key, short in zip(bridge_config.CREDENTIALS, ("token", "url", "key", "llm")):
+    value = os.environ.get(key)
+    print(short + "_set=" + ("yes" if value else "no"))
+    print(short + "_match=" + ("yes" if value == os.environ.get("EXPECTED_" + short.upper()) else "no"))
 """
-    )
     if secrets_path and os.path.isfile(secrets_path):
         os.chmod(secrets_path, mode)
     return subprocess.run(
-        ["bash", "-c", script],
+        [sys.executable, "-B", "-c", script],
         cwd=str(ROOT),
         env=env,
         text=True,
@@ -125,20 +106,24 @@ class TestStartSecrets(unittest.TestCase):
         self.assertIn('[ "${1:-}" = "--pairing-only" ]', (ROOT / "ensure.sh").read_text())
         self.assertIn('python3 -u relay.py', (ROOT / "supervise.sh").read_text())
 
-    def test_start_sh_has_expected_loader(self):
-        block = secrets_block()
-        self.assertIn(
-            "GROKBOT_SECRETS_FILE:-/workspace/.secrets/grokbot-telegram.env", block
-        )
-        self.assertIn("set -a", block)
-        self.assertIn('."$SECRETS_FILE"', block.replace(" ", ""))
-        self.assertIn("set +a", block)
-        self.assertIn("_SECRETS_KEEP_", block)
-        self.assertIn("group- or other-readable", block)
-        self.assertIn("group- or other-writable", block)
-        self.assertIn("not owned by the current user", block)
-        self.assertNotIn("echo $", block)
-        self.assertNotIn("cat ", block)
+    def test_check_loads_persisted_credentials_in_clean_shell(self):
+        write_secrets(self.secrets)
+        script = """
+import relay, sys
+from unittest.mock import patch
+sys.argv = ["relay.py", "--check", "--require-webhook"]
+with patch.object(relay, "load_dotenv"), patch.object(relay, "tg", return_value={"id": 1}) as tg:
+    relay.main()
+    tg.assert_called_once_with("getMe", timeout=15)
+"""
+        proc = subprocess.run([sys.executable, "-B", "-c", script], cwd=ROOT,
+                              env={"GROKBOT_SECRETS_FILE": str(self.secrets),
+                                   "GROKBOT_DATA_DIR": self.tmp.name},
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("webhook configured: True", proc.stdout)
+        self.assert_no_sentinels(proc)
+        self.assertIn("python3 relay.py --check --require-webhook", START_SH.read_text())
 
     def test_loads_0600_file_without_echoing(self):
         write_secrets(self.secrets)
@@ -184,26 +169,59 @@ class TestStartSecrets(unittest.TestCase):
         self.assertIn("token_match=yes", proc.stdout)
         self.assertIn("key_match=yes", proc.stdout)
 
-    def test_warns_if_group_or_other_readable_and_still_loads(self):
+    def test_unsafe_modes_refused(self):
         write_secrets(self.secrets)
-        proc = run_block(str(self.secrets), 0o644)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assert_no_sentinels(proc)
-        self.assertIn("group- or other-readable", proc.stdout)
-        self.assertNotIn("group- or other-writable", proc.stdout)
-        self.assertIn("token_match=yes", proc.stdout)
-        # Warning only; do not chmod the file.
-        self.assertEqual(self.secrets.stat().st_mode & 0o777, 0o644)
+        for mode in (0o644, 0o620, 0o606, 0o777):
+            with self.subTest(mode=mode):
+                proc = run_block(str(self.secrets), mode)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("Unsafe secrets file", proc.stderr)
+                self.assert_no_sentinels(proc)
+                self.assertEqual(self.secrets.stat().st_mode & 0o777, mode)
 
-    def test_warns_if_group_or_other_writable_and_still_loads(self):
+    def test_foreign_owner_refused(self):
         write_secrets(self.secrets)
-        proc = run_block(str(self.secrets), 0o620)
+        with patch.dict(os.environ, GROKBOT_SECRETS_FILE=str(self.secrets)), \
+             patch.object(os, "geteuid", return_value=self.secrets.stat().st_uid + 1):
+            with self.assertRaisesRegex(SystemExit, "Unsafe secrets file"):
+                bridge_config.load_secrets()
+
+    def test_link_and_parent_link_refused(self):
+        write_secrets(self.secrets)
+        link = self.secrets.with_name("link")
+        link.symlink_to(self.secrets)
+        parent = link.with_name("directory")
+        parent.symlink_to(link.parent)
+        for path in (link, parent / self.secrets.name):
+            proc = run_block(str(path), 0o600)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assert_no_sentinels(proc)
+
+    def test_secrets_are_never_shell_code(self):
+        marker = self.secrets.with_name("marker")
+        for line in (f"touch {marker}", "PATH=/invalid", f"export TELEGRAM_BOT_TOKEN=$(touch {marker})"):
+            self.secrets.write_text(line + "\n")
+            proc = run_block(str(self.secrets), 0o600)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(marker.exists())
+            self.assertNotIn(line, proc.stderr)
+        self.secrets.write_text(r"export GROKBOT_WEBHOOK_KEY=one\&two\ three" + "\n")
+        proc = run_block(str(self.secrets), 0o600, {"EXPECTED_KEY": "one&two three"})
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("key_match=yes", proc.stdout)
+
+    def test_start_rejects_unsafe_file_before_getme(self):
+        root = self.secrets.parent
+        for name in ("start.sh", "pidutil.sh", "bridge_config.py", "relay.py"):
+            shutil.copy(ROOT / name, root / name)
+        write_secrets(self.secrets)
+        self.secrets.chmod(0o640)
+        proc = subprocess.run(["bash", "start.sh"], cwd=root, text=True, capture_output=True,
+                              env={"PATH": os.environ["PATH"], "GROKBOT_SECRETS_FILE": str(self.secrets)})
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Unsafe secrets file", proc.stderr)
         self.assert_no_sentinels(proc)
-        self.assertIn("group- or other-writable", proc.stdout)
-        self.assertNotIn("group- or other-readable", proc.stdout)
-        self.assertIn("token_match=yes", proc.stdout)
-        self.assertEqual(self.secrets.stat().st_mode & 0o777, 0o620)
+        self.assertFalse((root / "relay.pid").exists())
 
     def test_missing_file_is_ok(self):
         missing = Path(self.tmp.name) / "missing.env"

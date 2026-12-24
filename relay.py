@@ -6,10 +6,11 @@ transcriber.py (faster-whisper in a separate venv) in a long-lived subprocess.
 Outbox replies may attach a local photo, video, document or audio file.
 
 Configuration comes from environment variables (see .env.example).
-Secrets come only from the environment; nothing secret is logged or saved.
+Credential files are read as private data by bridge_config.
 """
 import base64, collections, fcntl, http.client, json, math, os, re, secrets, select, shutil, stat, subprocess, sys, threading, time, urllib.error, urllib.request
 from contextlib import contextmanager
+from bridge_config import load_dotenv, load_secrets
 
 os.umask(0o077)                    # also covers library use and approve.py
 
@@ -37,32 +38,6 @@ ASR_LOAD_TIMEOUT = 180
 ASR_TIMEOUT = int(os.environ.get("GROKBOT_ASR_TIMEOUT") or "90")
 TYPING_MAX = float(os.environ.get("GROKBOT_TYPING_MAX") or "180")
 _BOT_URL_RE = re.compile(r"/bot[0-9]+:[A-Za-z0-9_-]+")
-
-def load_dotenv(path=None):
-    """Load KEY=VALUE lines from .env next to this file. Existing environment variables win.
-    Values are never printed."""
-    path = path or os.path.join(CODE_DIR, ".env")
-    try:
-        with open(path) as f:
-            lines = f.read().splitlines()
-            readable = os.fstat(f.fileno()).st_mode & 0o044
-    except FileNotFoundError:
-        return
-    for line in lines:
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        k = k.strip()
-        if k.startswith("export "):
-            k = k[7:].strip()
-        v = v.strip()
-        if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
-            v = v[1:-1]
-        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) and k not in os.environ:
-            os.environ[k] = v
-    if readable:
-        log("warning: .env is group- or other-readable; run chmod 600 .env")
 
 def private_dir(path):
     os.makedirs(path, mode=0o700, exist_ok=True)
@@ -1404,12 +1379,15 @@ _last_cleanup = 0.0
 def main():
     os.umask(0o077)
     load_dotenv()
+    load_secrets()
     configure_paths()
     tok = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
     if tok:
         os.environ["TELEGRAM_BOT_TOKEN"] = tok
     if not tok:
         sys.exit("TELEGRAM_BOT_TOKEN is not set")
+    if "--require-webhook" in sys.argv and not pairing_only() and not webhook_config():
+        sys.exit("GROKBOT_WEBHOOK_URL / GROKBOT_WEBHOOK_KEY not set. Use --pairing-only to disable forwarding.")
     secure_runtime()
     seed_allowlist()
     if "--check" in sys.argv:
