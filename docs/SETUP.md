@@ -155,9 +155,10 @@ persistence see [the walkthrough](SETUP-GUIDE.md#persist-secrets-across-reboots)
 See [upgrade steps](../README.md#upgrading) before updating an existing installation.
 
 Both startup and `--check` validate the upload timeout before contacting
-Telegram. Use only ASCII digits for the value, for example `300`. The
-`.env` reader trims spaces around unquoted values. Spaces inside quotes or
-in an exported value, signs, underscores and suffixes are invalid.
+Telegram. Use only ASCII digits, for example `300`. The `.env` reader trims
+spaces around unquoted values even when the line starts with `export`.
+Spaces inside quotes in `.env` or in a value supplied through the process
+environment are invalid. Signs, underscores and suffixes are also invalid.
 
 ### 4. (Optional) Voice notes
 
