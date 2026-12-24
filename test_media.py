@@ -148,6 +148,7 @@ class TestText(Base):
         self.upd(4, {"text": "hi"}, user=STRANGER)
         self.assertFalse(self.forwarded)
         self.assertIn("pairing code", self.sends()[0]["text"])
+        self.assertIn(f"user_id={STRANGER}", self.sends()[0]["text"])
 
     def test_pairing_collision(self):
         with patch.object(relay.secrets, "token_hex", side_effect=["a"*16, "a"*16, "b"*16]) as rand:
@@ -788,6 +789,18 @@ class TestIncoming(Base):
         self.assertFalse(self.forwarded)
         self.assertFalse(self.llm)
         self.assertFalse(os.path.exists(os.path.join(relay.HOME, "incoming", "805.json")))
+
+    def test_demotion_between_webhook_attempts(self):
+        def demote(*args, **kwargs):
+            with relay.state() as s:
+                s["roles"][str(OWNER)] = "member"
+            raise TimeoutError()
+        with patch.object(relay, "forward", self.original["forward"]), \
+             patch.object(relay.urllib.request, "urlopen", side_effect=demote) as post, \
+             patch.object(relay.time, "sleep"):
+            self.upd(809, {"text": "private"})
+        self.assertEqual(post.call_count, 1)
+        self.assertFalse(self.llm)
 
     def test_demoted_video_retry_discards_caption(self):
         self.files = {"v": b"video"}

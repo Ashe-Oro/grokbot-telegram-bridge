@@ -448,7 +448,7 @@ AUD_EXT = {"audio/ogg": ".ogg", "audio/mpeg": ".mp3", "audio/mp4": ".m4a", "audi
 
 def _ext(name, mime, table, default):
     e = os.path.splitext(name or "")[1].lower()
-    if e in table.values():
+    if e in table.values() or (table is IMG_EXT and e == ".jpeg"):
         return e
     return table.get((mime or "").lower(), default)
 
@@ -633,6 +633,9 @@ def forward(event):
         log(f"webhook invalid URL update_id={event['update_id']}")
         return False
     for attempt in range(3):
+        with state(write=False) as s:
+            if role_of(s, event["user_id"]) != "admin":
+                return False
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
                 log(f"forwarded update_id={event['update_id']} status={r.status}")
@@ -998,8 +1001,9 @@ class Bot:
                 return
             pending["last_reply"] = now
         log(f"pairing code issued user_id={uid}")
+        identity = f" (user_id={uid})" if msg["chat"].get("type") == "private" else ""
         send_text(msg["chat"]["id"], "This bot is private. To request access, ask the owner to "
-                  f"approve pairing code: {code}", msg.get("message_id"))
+                  f"approve pairing code: {code}{identity}", msg.get("message_id"))
 
     def accepts_chat(self, msg):
         kind = (msg.get("chat") or {}).get("type")
