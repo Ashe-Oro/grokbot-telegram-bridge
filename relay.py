@@ -262,6 +262,27 @@ class TgError(Exception):
         super().__init__(f"HTTP {status}: {desc}")
         self.status, self.desc, self.retry_after = status, desc, retry_after
 
+POLL_TIMEOUT = 25
+POLL_MARGIN = 25
+
+def _poll_timeout():
+    try:
+        os.write(2, b"getUpdates watchdog expired, exiting for restart\n")
+    finally:
+        os._exit(1)
+
+def _get_updates(offset):
+    # Allow the 40-second socket timeout to recover in-process. It applies
+    # per operation and doesn't cover DNS, so bound the entire poll as well.
+    watchdog = threading.Timer(POLL_TIMEOUT + POLL_MARGIN, _poll_timeout)
+    watchdog.start()
+    try:
+        return tg("getUpdates", {"offset": offset, "timeout": POLL_TIMEOUT,
+                                 "allowed_updates": ["message"]}, timeout=40)
+    finally:
+        watchdog.cancel()
+        watchdog.join()
+
 def tg(method, params=None, timeout=35):
     token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
     try:
@@ -1246,8 +1267,7 @@ class Bot:
             with state(write=False) as s:
                 offset = s["offset"]
             try:
-                updates = tg("getUpdates", {"offset": offset, "timeout": 25,
-                                            "allowed_updates": ["message"]}, timeout=40)
+                updates = _get_updates(offset)
                 backoff = 1
             except TgError as e:
                 wait = e.retry_after or backoff
